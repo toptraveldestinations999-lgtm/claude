@@ -9,6 +9,7 @@ import type { Algorithm, JwtPayload, VerifyOptions } from 'jsonwebtoken';
 import type { TAgentsEndpoint } from 'librechat-data-provider';
 import type { RequestInit } from 'undici';
 import type { GetAppConfigOptions } from '../app/service';
+import type { ServerRequest } from '~/types/http';
 import {
   getLibreChatRolesForOpenIdSync,
   getOpenIdRolesForOpenIdSync,
@@ -18,6 +19,7 @@ import {
 import { findOpenIDUser, getOpenIdEmail, normalizeOpenIdIssuer } from '../auth/openid';
 import { getEnvProxyDispatcher, getHttpsProxyAgent } from '~/utils/proxy';
 import { isEnabled, math } from '~/utils';
+import { tenantContextMiddleware } from './tenant';
 
 export interface RemoteAgentAuthDeps {
   apiKeyMiddleware: RequestHandler;
@@ -293,6 +295,23 @@ function isApiKeyEnabled(config: AppConfig): boolean {
   return getRemoteAuthConfig(config)?.apiKey?.enabled !== false;
 }
 
+function continueWithAuthenticatedTenantContext(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  const requestTenantId = getTenantId();
+  const userTenantId = (req.user as { tenantId?: string } | undefined)?.tenantId;
+
+  if (requestTenantId && userTenantId && requestTenantId !== userTenantId) {
+    logger.warn('[remoteAgentAuth] Authenticated user tenant conflicts with request tenant context');
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  tenantContextMiddleware(req as ServerRequest, res, next);
+}
+
 async function enforceApiKeyTenantPolicy(
   req: Request,
   res: Response,
@@ -307,7 +326,7 @@ async function enforceApiKeyTenantPolicy(
     return;
   }
 
-  next();
+  continueWithAuthenticatedTenantContext(req, res, next);
 }
 
 async function runApiKeyAuth(
@@ -687,7 +706,7 @@ export function createRemoteAgentAuth({
       await updateResolvedUser(userResolution, updateUser);
 
       req.user = userResolution.user;
-      return next();
+      return continueWithAuthenticatedTenantContext(req, res, next);
     } catch (err) {
       logger.error('[remoteAgentAuth] Unexpected error', err);
       res.status(500).json({ error: 'Internal server error' });
