@@ -1,8 +1,8 @@
 import React, { memo, useState, useCallback, useRef, useEffect } from 'react';
 import copy from 'copy-to-clipboard';
-import { TooltipAnchor } from '@librechat/client';
-
-import { Expand, ChevronUp, ChevronDown } from 'lucide-react';
+import { Expand } from 'lucide-react';
+import { ChevronUp, ChevronDown } from 'lucide';
+import { MorphIcon, TooltipAnchor } from '@librechat/client';
 import CopyButton from '~/components/Messages/Content/CopyButton';
 import { useLocalize } from '~/hooks';
 import cn from '~/utils/cn';
@@ -88,7 +88,7 @@ const MermaidHeader: React.FC<MermaidHeaderProps> = memo(
                 className={iconBtnClass}
                 onClick={handleToggleCode}
               >
-                {showCode ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                <MorphIcon icon={showCode ? ChevronUp : ChevronDown} className="h-4 w-4" />
               </button>
             }
           />

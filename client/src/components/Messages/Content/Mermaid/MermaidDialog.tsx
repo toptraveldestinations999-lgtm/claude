@@ -1,11 +1,11 @@
 import React, { memo, useState, useCallback, useRef, useEffect } from 'react';
+import { X } from 'lucide-react';
 import copy from 'copy-to-clipboard';
-import { X, ChevronUp, ChevronDown } from 'lucide-react';
+import { Copy, Check, ChevronUp, ChevronDown } from 'lucide';
 import {
   Button,
   OGDialog,
-  Clipboard,
-  CheckMark,
+  MorphIcon,
   OGDialogClose,
   OGDialogTitle,
   OGDialogContent,
@@ -82,7 +82,7 @@ const MermaidDialog: React.FC<MermaidDialogProps> = memo(
                 className="h-auto min-w-[6rem] gap-1 rounded-sm px-1 py-0 text-xs text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-border-heavy focus-visible:ring-offset-0"
                 onClick={handleToggleCode}
               >
-                {showCode ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                <MorphIcon icon={showCode ? ChevronUp : ChevronDown} className="h-4 w-4" />
                 {showCode ? localize('com_ui_hide_code') : localize('com_ui_show_code')}
               </Button>
               <Button
@@ -92,7 +92,7 @@ const MermaidDialog: React.FC<MermaidDialogProps> = memo(
                 className="h-auto gap-1 rounded-sm px-1 py-0 text-xs text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:ring-border-heavy focus-visible:ring-offset-0"
                 onClick={handleCopy}
               >
-                {isCopied ? <CheckMark className="h-[18px] w-[18px]" /> : <Clipboard />}
+                <MorphIcon icon={isCopied ? Check : Copy} size={18} />
                 {localize('com_ui_copy_code')}
               </Button>
               <OGDialogClose className="rounded-sm p-1 text-text-secondary hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-heavy">
