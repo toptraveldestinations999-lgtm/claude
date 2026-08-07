@@ -24,7 +24,7 @@ jest.mock('react-router-dom', () => ({
 /* Not `{ virtual: true }`: that option is for modules with no file on disk, and
    `@librechat/client` is a real workspace package. Registering a real module
    virtually let resolution fall through to the package itself, which rendered
-   the dialog through its Radix portal and handed back the real toast context —
+   the dialog through its Radix portal and handed back the real toast context;
    so the file input escaped the container and `showToast` was never the spy. */
 jest.mock('@librechat/client', () => {
   const React = jest.requireActual<typeof import('react')>('react');
