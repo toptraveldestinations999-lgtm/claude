@@ -4,6 +4,7 @@ import type {
   TMessageContentParts,
   SearchResultData,
   TAttachment,
+  TMessage,
   Agents,
 } from 'librechat-data-provider';
 import type { ReactNode, ReactElement } from 'react';
@@ -18,6 +19,7 @@ import ApprovalProvider from './ApprovalContext';
 import MemoryArtifacts from './MemoryArtifacts';
 import ToolCallGroup from './ToolCallGroup';
 import Container from './Container';
+import Files from './Files';
 import Part from './Part';
 
 const getToolCallId = (part: TMessageContentParts): string =>
@@ -140,6 +142,15 @@ type ContentPartsProps = {
   isLast: boolean;
   isSubmitting: boolean;
   isLatestMessage?: boolean;
+  /**
+   * The message's own attachments. Images among them already render as
+   * `image_file` parts, so only the rest are shown here — but the rest have
+   * no content part at all, and `Container` (the only other consumer of this
+   * field) is never reached by a message that has content. Without this, an
+   * assistant turn that carries both reasoning and a generated file renders
+   * the reasoning and silently drops the file.
+   */
+  files?: TMessage['files'];
   edit?: boolean;
   enterEdit?: (cancel?: boolean) => void | null | undefined;
   siblingIdx?: number;
@@ -157,6 +168,7 @@ type ContentPartsProps = {
  */
 const ContentParts = memo(function ContentParts({
   edit,
+  files,
   isLast,
   content,
   manualSkills,
@@ -174,6 +186,21 @@ const ContentParts = memo(function ContentParts({
   createdAt,
 }: ContentPartsProps) {
   const attachmentMap = useMemo(() => mapAttachments(attachments ?? []), [attachments]);
+  const nonImageFiles = useMemo(
+    () => files?.filter((file) => file.type?.startsWith('image/') !== true),
+    [files],
+  );
+  /** Rendered by every branch below, and by none of the parts: images already
+   * have an `image_file` part, and `Container` is only reached by messages that
+   * carry no content at all. Hoisted rather than inlined once so the edit and
+   * parallel paths cannot silently drop it the way the sequential path was the
+   * only one to handle. */
+  const filesSlot =
+    nonImageFiles != null && nonImageFiles.length > 0 ? (
+      <Container>
+        <Files files={nonImageFiles} />
+      </Container>
+    ) : null;
   const effectiveIsSubmitting = isLatestMessage ? isSubmitting : false;
   const toolGroupExpansionRef = useRef(new Map<string, ToolCallGroupExpansionState>());
   const fallbackScopeRef = useRef({ messageId, scope: 0 });
@@ -398,6 +425,7 @@ const ContentParts = memo(function ContentParts({
   if (edit === true && enterEdit && setSiblingIdx) {
     return (
       <>
+        {filesSlot}
         {(content ?? []).map((part, idx) => {
           if (!part) {
             return null;
@@ -446,6 +474,7 @@ const ContentParts = memo(function ContentParts({
   if (hasParallelContent) {
     return (
       <ApprovalProvider>
+        {filesSlot}
         {renderPendingSkills()}
         <ParallelContentRenderer
           content={content}
@@ -467,6 +496,7 @@ const ContentParts = memo(function ContentParts({
     <ApprovalProvider>
       <SearchContext.Provider value={{ searchResults }}>
         <MemoryArtifacts attachments={attachments} />
+        {filesSlot}
         {renderPendingSkills()}
         {showEmptyCursor && (
           <Container>
