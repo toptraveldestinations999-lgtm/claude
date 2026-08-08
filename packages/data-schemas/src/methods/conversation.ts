@@ -12,6 +12,7 @@ import { createTempChatExpirationDate } from '~/utils/tempChatRetention';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { isValidObjectIdString } from '~/utils/objectId';
 import { decrementTagCounts } from './conversationTag';
+import { enqueueSearchEvents } from '~/search/events';
 import logger from '~/config/winston';
 
 export interface ConversationMethods {
@@ -39,7 +40,8 @@ export interface ConversationMethods {
       limit?: number;
       isArchived?: boolean;
       tags?: string[];
-      search?: string;
+      /** Externally resolved candidate conversation ids; `[]` means no matches. */
+      searchIds?: string[] | null;
       sortBy?: string;
       sortDirection?: string;
       projectId?: string;
@@ -529,7 +531,7 @@ export function createConversationMethods(
       limit = 25,
       isArchived = false,
       tags,
-      search,
+      searchIds,
       sortBy = 'updatedAt',
       sortDirection = 'desc',
       projectId,
@@ -538,7 +540,7 @@ export function createConversationMethods(
       limit?: number;
       isArchived?: boolean;
       tags?: string[];
-      search?: string;
+      searchIds?: string[] | null;
       sortBy?: string;
       sortDirection?: string;
       projectId?: string;
@@ -568,29 +570,20 @@ export function createConversationMethods(
 
     filters.push(getVisibleConversationRetentionFilter());
 
-    if (search) {
-      try {
-        const meiliResults = await (
-          Conversation as unknown as {
-            meiliSearch: (
-              query: string,
-              options: Record<string, string>,
-            ) => Promise<{
-              hits: Array<{ conversationId: string }>;
-            }>;
-          }
-        ).meiliSearch(search, { filter: `user = "${user}"` });
-        const matchingIds = Array.isArray(meiliResults.hits)
-          ? meiliResults.hits.map((result) => result.conversationId)
-          : [];
-        if (!matchingIds.length) {
-          return { conversations: [], nextCursor: null };
-        }
-        filters.push({ conversationId: { $in: matchingIds } } as FilterQuery<IConversation>);
-      } catch (error) {
-        logger.error('[getConvosByCursor] Error during meiliSearch', error);
-        throw new Error('Error during meiliSearch');
+    /**
+     * Candidate ids are resolved by the caller, not here. This method owns
+     * filtering, ordering and pagination over the primary store; whichever search
+     * store produced the candidates is the route adapter's concern, which is what
+     * lets this package stay independent of it.
+     *
+     * An empty array means "searched, matched nothing" and must return nothing —
+     * distinct from `undefined`, which means "not a search".
+     */
+    if (searchIds) {
+      if (searchIds.length === 0) {
+        return { conversations: [], nextCursor: null };
       }
+      filters.push({ conversationId: { $in: searchIds } } as FilterQuery<IConversation>);
     }
 
     const validSortFields = ['title', 'createdAt', 'updatedAt'];
@@ -749,7 +742,7 @@ export function createConversationMethods(
       const { deleteMessages } = getMessageMethods();
       const userFilter = { ...filter, user };
       const conversations = await Conversation.find(userFilter).select(
-        'conversationId chatProjectId tags',
+        'conversationId chatProjectId tags tenantId',
       );
       const conversationIds = conversations.map((c) => c.conversationId);
       const projectIds = new Set(
@@ -792,6 +785,22 @@ export function createConversationMethods(
       if (deleted) {
         await decrementTagCounts(mongoose, user, tagDecrements);
       }
+
+      /**
+       * Explicit tombstones alongside the `deleteMany` hook: this method already
+       * holds the exact keys it removed, so the projector learns them without a
+       * second read and without depending on middleware that bulk paths skip.
+       */
+      await enqueueSearchEvents(
+        mongoose,
+        conversations.map((conversation) => ({
+          tenantId: conversation.tenantId ?? null,
+          userId: user,
+          kind: 'conversation' as const,
+          recordId: conversation.conversationId,
+          op: 'tombstone' as const,
+        })),
+      );
 
       /**
        * Post-delete cleanup is best-effort: the conversations are already gone, so a
