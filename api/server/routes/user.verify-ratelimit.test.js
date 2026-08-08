@@ -2,13 +2,17 @@ const express = require('express');
 const request = require('supertest');
 
 const mockVerifyEmailSubmissionLimiter = jest.fn((req, res, next) => next());
+const mockEmailChangeSubmissionLimiter = jest.fn((req, res, next) => next());
 const mockVerifyEmailController = jest.fn((req, res) => res.status(204).end());
+const mockConfirmEmailChangeController = jest.fn((req, res) => res.status(204).end());
 
 jest.mock('~/server/controllers/UserController', () => ({
   getUserController: jest.fn((req, res) => res.status(204).end()),
   deleteUserController: jest.fn((req, res) => res.status(204).end()),
   acceptTermsController: jest.fn((req, res) => res.status(204).end()),
   verifyEmailController: (...args) => mockVerifyEmailController(...args),
+  requestEmailChangeController: jest.fn((req, res) => res.status(204).end()),
+  confirmEmailChangeController: (...args) => mockConfirmEmailChangeController(...args),
   getTermsStatusController: jest.fn((req, res) => res.status(204).end()),
   updateUserPluginsController: jest.fn((req, res) => res.status(204).end()),
   resendVerificationController: jest.fn((req, res) => res.status(204).end()),
@@ -21,6 +25,8 @@ jest.mock('~/server/middleware', () => {
     canDeleteAccount: pass,
     configMiddleware: pass,
     verifyEmailLimiter: pass,
+    emailChangeLimiter: pass,
+    emailChangeSubmissionLimiter: (...args) => mockEmailChangeSubmissionLimiter(...args),
     verifyEmailSubmissionLimiter: (...args) => mockVerifyEmailSubmissionLimiter(...args),
   };
 });
@@ -38,7 +44,9 @@ describe('POST /api/user/verify rate limiting', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockVerifyEmailSubmissionLimiter.mockImplementation((req, res, next) => next());
+    mockEmailChangeSubmissionLimiter.mockImplementation((req, res, next) => next());
     mockVerifyEmailController.mockImplementation((req, res) => res.status(204).end());
+    mockConfirmEmailChangeController.mockImplementation((req, res) => res.status(204).end());
 
     app = express();
     app.use(express.json());
@@ -67,5 +75,16 @@ describe('POST /api/user/verify rate limiting', () => {
 
     expect(response.body).toEqual({ message: 'Too many verification attempts' });
     expect(mockVerifyEmailController).not.toHaveBeenCalled();
+  });
+
+  it('limits email change confirmation before checking the token', async () => {
+    await request(app).post('/api/user/email/verify').send({ token: 'token' }).expect(204);
+
+    expect(mockEmailChangeSubmissionLimiter).toHaveBeenCalledTimes(1);
+    expect(mockVerifyEmailSubmissionLimiter).not.toHaveBeenCalled();
+    expect(mockConfirmEmailChangeController).toHaveBeenCalledTimes(1);
+    expect(mockEmailChangeSubmissionLimiter.mock.invocationCallOrder[0]).toBeLessThan(
+      mockConfirmEmailChangeController.mock.invocationCallOrder[0],
+    );
   });
 });
