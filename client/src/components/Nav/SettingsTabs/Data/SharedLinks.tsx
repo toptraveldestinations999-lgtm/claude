@@ -1,16 +1,8 @@
-import { useCallback, useState, useMemo, useEffect } from 'react';
+import { useCallback, useState, useMemo } from 'react';
 import { Trans } from 'react-i18next';
-import debounce from 'lodash/debounce';
 import { useRecoilValue } from 'recoil';
 import { Link } from 'react-router-dom';
-import {
-  ArrowUp,
-  TrashIcon,
-  ArrowDown,
-  ArrowUpDown,
-  ExternalLink,
-  MessageSquare,
-} from 'lucide-react';
+import { TrashIcon, ExternalLink, MessageSquare } from 'lucide-react';
 import {
   Label,
   Button,
@@ -20,14 +12,22 @@ import {
   useMediaQuery,
   OGDialogTitle,
   TooltipAnchor,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
   OGDialogHeader,
   OGDialogTrigger,
   OGDialogContent,
   useToastContext,
-  OGDialogTemplate,
 } from '@librechat/client';
 import type { SharedLinkItem, SharedLinksListParams } from 'librechat-data-provider';
-import type { TranslationKeys } from '~/hooks';
+import type { SortingState, Updater } from '@tanstack/react-table';
+import type { TableColumn } from '@librechat/client';
 import { useDeleteSharedLinkMutation, useSharedLinksQuery } from '~/data-provider';
 import { NotificationSeverity } from '~/common';
 import { useLocalize } from '~/hooks';
@@ -42,6 +42,8 @@ const DEFAULT_PARAMS: SharedLinksListParams = {
   sortDirection: 'desc',
   search: '',
 };
+
+type SharedLinkRow = SharedLinkItem & Record<string, unknown>;
 
 export default function SharedLinks() {
   const localize = useLocalize();
@@ -63,31 +65,53 @@ export default function SharedLinks() {
     });
 
   const handleFilterChange = useCallback((value: string) => {
-    const encodedValue = encodeURIComponent(value.trim());
     setQueryParams((prev) => ({
       ...prev,
-      search: encodedValue,
+      search: value.trim(),
     }));
   }, []);
 
-  const debouncedFilterChange = useMemo(
-    () => debounce(handleFilterChange, 300),
-    [handleFilterChange],
-  );
-
-  useEffect(() => {
-    return () => {
-      debouncedFilterChange.cancel();
-    };
-  }, [debouncedFilterChange]);
-
-  const allLinks = useMemo(() => {
+  const allLinks = useMemo<SharedLinkRow[]>(() => {
     if (!data?.pages) {
       return [];
     }
 
     return data.pages.flatMap((page) => page.links.filter(Boolean));
   }, [data?.pages]);
+
+  const sorting = useMemo<SortingState>(
+    () => [
+      {
+        id: queryParams.sortBy,
+        desc: queryParams.sortDirection === 'desc',
+      },
+    ],
+    [queryParams.sortBy, queryParams.sortDirection],
+  );
+
+  const handleSortingChange = useCallback((updater: Updater<SortingState>) => {
+    setQueryParams((prev) => {
+      const currentSorting: SortingState = [
+        { id: prev.sortBy, desc: prev.sortDirection === 'desc' },
+      ];
+      const nextSorting = typeof updater === 'function' ? updater(currentSorting) : updater;
+      const nextSort = nextSorting[0];
+
+      if (nextSort?.id !== 'title' && nextSort?.id !== 'createdAt') {
+        return {
+          ...prev,
+          sortBy: DEFAULT_PARAMS.sortBy,
+          sortDirection: DEFAULT_PARAMS.sortDirection,
+        };
+      }
+
+      return {
+        ...prev,
+        sortBy: nextSort.id,
+        sortDirection: nextSort.desc ? 'desc' : 'asc',
+      };
+    });
+  }, []);
 
   const deleteMutation = useDeleteSharedLinkMutation({
     onSuccess: async () => {
@@ -112,7 +136,7 @@ export default function SharedLinks() {
 
       if (validRows.length === 0) {
         showToast({
-          message: localize('com_ui_no_valid_items' as TranslationKeys),
+          message: localize('com_ui_no_valid_items'),
           severity: NotificationSeverity.WARNING,
         });
         return;
@@ -126,15 +150,15 @@ export default function SharedLinks() {
         showToast({
           message: localize(
             validRows.length === 1
-              ? ('com_ui_shared_link_delete_success' as TranslationKeys)
-              : ('com_ui_shared_link_bulk_delete_success' as TranslationKeys),
+              ? 'com_ui_shared_link_delete_success'
+              : 'com_ui_shared_link_bulk_delete_success',
           ),
           severity: NotificationSeverity.SUCCESS,
         });
       } catch (error) {
         console.error('Failed to delete shared links:', error);
         showToast({
-          message: localize('com_ui_bulk_delete_error' as TranslationKeys),
+          message: localize('com_ui_bulk_delete_error'),
           severity: NotificationSeverity.ERROR,
         });
       }
@@ -149,48 +173,17 @@ export default function SharedLinks() {
     await fetchNextPage();
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
-  const confirmDelete = useCallback(() => {
+  const confirmDelete = useCallback(async () => {
     if (deleteRow) {
-      handleDelete([deleteRow]);
+      await handleDelete([deleteRow]);
     }
-    setIsDeleteOpen(false);
   }, [deleteRow, handleDelete]);
 
-  const columns = useMemo(
+  const columns = useMemo<TableColumn<SharedLinkRow, unknown>[]>(
     () => [
       {
         accessorKey: 'title',
-        header: ({ column }) => {
-          const sortState = column.getIsSorted();
-          let SortIcon = ArrowUpDown;
-          let ariaSort: 'ascending' | 'descending' | 'none' = 'none';
-          if (sortState === 'desc') {
-            SortIcon = ArrowDown;
-            ariaSort = 'descending';
-          } else if (sortState === 'asc') {
-            SortIcon = ArrowUp;
-            ariaSort = 'ascending';
-          }
-          return (
-            <TooltipAnchor
-              description={localize('com_ui_name_sort')}
-              side="top"
-              render={
-                <Button
-                  variant="ghost"
-                  onClick={() => column.toggleSorting(column.getIsSorted() === 'asc')}
-                  className="px-2 py-0 text-xs hover:bg-surface-hover sm:px-2 sm:py-2 sm:text-sm"
-                  aria-sort={ariaSort}
-                  aria-label={localize('com_ui_name_sort')}
-                  aria-current={sortState ? 'true' : 'false'}
-                >
-                  {localize('com_ui_name')}
-                  <SortIcon className="ml-2 h-3 w-4 sm:h-4 sm:w-4" />
-                </Button>
-              }
-            />
-          );
-        },
+        header: localize('com_ui_name'),
         cell: ({ row }) => {
           const { title, shareId } = row.original;
           return (
@@ -199,7 +192,7 @@ export default function SharedLinks() {
                 to={`/share/${shareId}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="group flex items-center gap-1 truncate rounded-sm text-blue-600 underline decoration-1 underline-offset-2 hover:decoration-2 focus:outline-none focus:ring-2 focus:ring-ring"
+                className="group flex items-center gap-1 truncate rounded-sm text-text-primary underline decoration-1 underline-offset-2 hover:decoration-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary"
                 title={title}
               >
                 <span className="truncate">{title}</span>
@@ -212,59 +205,25 @@ export default function SharedLinks() {
           );
         },
         meta: {
-          size: '32%',
-          mobileSize: '50%',
+          width: 55,
+          isRowHeader: true,
         },
       },
       {
         accessorKey: 'createdAt',
-        header: ({ column }) => {
-          const sortState = column.getIsSorted();
-          let SortIcon = ArrowUpDown;
-          let ariaSort: 'ascending' | 'descending' | 'none' = 'none';
-          if (sortState === 'desc') {
-            SortIcon = ArrowDown;
-            ariaSort = 'descending';
-          } else if (sortState === 'asc') {
-            SortIcon = ArrowUp;
-            ariaSort = 'ascending';
-          }
-          return (
-            <TooltipAnchor
-              description={localize('com_ui_date_sort')}
-              side="top"
-              render={
-                <Button
-                  variant="ghost"
-                  onClick={() => column.toggleSorting(column.getIsSorted() === 'asc')}
-                  className="px-2 py-0 text-xs hover:bg-surface-hover sm:px-2 sm:py-2 sm:text-sm"
-                  aria-sort={ariaSort}
-                  aria-label={localize('com_ui_date_sort')}
-                  aria-current={sortState ? 'true' : 'false'}
-                >
-                  {localize('com_ui_date')}
-                  <SortIcon className="ml-2 h-3 w-4 sm:h-4 sm:w-4" />
-                </Button>
-              }
-            />
-          );
-        },
+        header: localize('com_ui_date'),
         cell: ({ row }) => formatDate(row.original.createdAt?.toString() ?? '', isSmallScreen),
         meta: {
-          size: '10%',
-          mobileSize: '20%',
+          width: 25,
+          desktopOnly: true,
         },
       },
       {
-        accessorKey: 'actions',
-        header: () => (
-          <Label className="px-2 py-0 text-xs sm:px-2 sm:py-2 sm:text-sm">
-            {localize('com_assistants_actions')}
-          </Label>
-        ),
+        id: 'actions',
+        header: localize('com_assistants_actions'),
+        enableSorting: false,
         meta: {
-          size: '7%',
-          mobileSize: '25%',
+          width: 20,
         },
         cell: ({ row }) => (
           <div className="flex items-center gap-2">
@@ -275,7 +234,7 @@ export default function SharedLinks() {
                   href={`/c/${row.original.conversationId}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex h-8 w-8 items-center justify-center rounded-md p-0 transition-colors hover:bg-surface-hover focus:outline-none focus:ring-2 focus:ring-ring"
+                  className="flex h-8 w-8 items-center justify-center rounded-md p-0 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary"
                   aria-label={localize('com_ui_open_source_chat_new_tab_title', {
                     title: row.original.title || localize('com_ui_untitled'),
                   })}
@@ -324,7 +283,7 @@ export default function SharedLinks() {
 
         <OGDialogContent
           title={localize('com_nav_shared_links')}
-          className="w-11/12 max-w-5xl bg-background text-text-primary shadow-2xl"
+          className="w-11/12 max-w-5xl bg-surface-primary text-text-primary shadow-2xl"
         >
           <OGDialogHeader>
             <OGDialogTitle>{localize('com_nav_shared_links')}</OGDialogTitle>
@@ -332,52 +291,60 @@ export default function SharedLinks() {
           <DataTable
             columns={columns}
             data={allLinks}
-            className="scrollbar-gutter-stable"
-            onDelete={handleDelete}
-            filterColumn="title"
+            getRowId={(row) => row.shareId}
+            className="scrollbar-gutter-stable h-[60vh]"
             hasNextPage={hasNextPage}
             isFetchingNextPage={isFetchingNextPage}
             fetchNextPage={handleFetchNextPage}
-            showCheckboxes={false}
-            onFilterChange={debouncedFilterChange}
+            sorting={sorting}
+            onSortingChange={handleSortingChange}
+            onFilterChange={handleFilterChange}
             filterValue={queryParams.search}
             isLoading={isLoading}
-            enableSearch={searchStore.enabled === true}
+            config={{
+              selection: { enableRowSelection: false, showCheckboxes: false },
+              search: { enableSearch: searchStore.enabled === true, debounce: 300 },
+            }}
           />
         </OGDialogContent>
       </OGDialog>
-      <OGDialog open={isDeleteOpen} onOpenChange={setIsDeleteOpen}>
-        <OGDialogTemplate
-          showCloseButton={false}
-          title={localize('com_ui_delete_shared_link_heading')}
-          className="max-w-[450px]"
-          main={
-            <>
-              <div
-                id="delete-shared-link-dialog"
-                className="flex w-full flex-col items-center gap-2"
-              >
-                <div className="grid w-full items-center gap-2">
-                  <Label htmlFor="dialog-confirm-delete" className="text-left text-sm font-medium">
-                    <Trans
-                      i18nKey="com_ui_delete_confirm_strong"
-                      values={{ title: deleteRow?.title }}
-                      components={{ strong: <strong /> }}
-                    />
-                  </Label>
-                </div>
-              </div>
-            </>
-          }
-          selection={{
-            selectHandler: confirmDelete,
-            selectClasses: `bg-red-700 dark:bg-red-600 hover:bg-red-800 dark:hover:bg-red-800 text-white ${
-              deleteMutation.isLoading ? 'cursor-not-allowed opacity-80' : ''
-            }`,
-            selectText: deleteMutation.isLoading ? <Spinner /> : localize('com_ui_delete'),
-          }}
-        />
-      </OGDialog>
+      <AlertDialog open={isDeleteOpen} onOpenChange={setIsDeleteOpen}>
+        <AlertDialogContent
+          id="delete-shared-link-dialog"
+          className="w-11/12 max-w-md bg-surface-primary"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-text-primary">
+              {localize('com_ui_delete_shared_link_heading')}
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-text-secondary">
+              <Trans
+                i18nKey="com_ui_delete_confirm_strong"
+                values={{ title: deleteRow?.title }}
+                components={{ strong: <strong /> }}
+              />
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              className="border-border-medium text-text-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary"
+              disabled={deleteMutation.isLoading}
+            >
+              {localize('com_ui_cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-surface-destructive text-white hover:bg-surface-destructive-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-text-primary"
+              disabled={deleteMutation.isLoading}
+              onClick={(event) => {
+                event.preventDefault();
+                void confirmDelete();
+              }}
+            >
+              {deleteMutation.isLoading ? <Spinner /> : localize('com_ui_delete_link')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
