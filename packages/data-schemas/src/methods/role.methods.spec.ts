@@ -9,6 +9,7 @@ import {
   CacheKeys,
 } from 'librechat-data-provider';
 import type { IRole, IUser, RolePermissions } from '..';
+import { getMCPAuthorityConsistencyModule } from './mcpAuthority/consistency';
 import { _resetStrictCache } from '../models/plugins/tenantIsolation';
 import { tenantStorage } from '~/config/tenantContext';
 import { createRoleMethods } from './role';
@@ -488,6 +489,26 @@ describe('updateAccessPermissions', () => {
 });
 
 describe('initializeRoles', () => {
+  it('keeps general startup available when a previous authority writer left the fence dirty', async () => {
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    await expect(
+      consistency.mutateMCPAuthority(async () => {
+        throw new Error('simulated writer crash');
+      }),
+    ).rejects.toThrow('simulated writer crash');
+    const dirty = await consistency.getMCPAuthorityConsistencyStatus();
+
+    try {
+      await expect(initializeRoles()).resolves.toBeUndefined();
+      await expect(Role.countDocuments()).resolves.toBe(0);
+    } finally {
+      await consistency.reconcileMCPAuthorityConsistency({
+        expectedGeneration: dirty.generation,
+        expectedOwnerId: dirty.ownerId!,
+      });
+    }
+  });
+
   beforeEach(async () => {
     await Role.deleteMany({});
   });
@@ -971,6 +992,18 @@ describe('updateRoleByName - cache on rename', () => {
     );
     expect(mockCache.set).toHaveBeenCalledTimes(1);
   });
+
+  it('returns a duplicate rename conflict without leaving MCP authority dirty', async () => {
+    await createRoleByName({ name: 'editor' });
+    await createRoleByName({ name: 'viewer' });
+    await Role.syncIndexes();
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+
+    await expect(updateRoleByName('editor', { name: 'viewer' })).rejects.toBeInstanceOf(Error);
+    await expect(consistency.getMCPAuthorityConsistencyStatus()).resolves.toMatchObject({
+      dirty: false,
+    });
+  });
 });
 
 describe('listUsersByRole', () => {
@@ -1262,5 +1295,32 @@ describe('createRoleByName - duplicate key race', () => {
     await expect(createRoleByName({ name: 'editor2' })).rejects.toThrow(/already exists/);
 
     insertSpy.mockRestore();
+  });
+});
+
+describe('MCP authority consistency', () => {
+  it('publishes a new generation after a role mutation', async () => {
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    const before = await consistency.initializeMCPAuthorityConsistency();
+
+    await createRoleByName({
+      name: 'mcp-authority-role',
+      permissions: { MCP_SERVERS: { USE: true } } as RolePermissions,
+    });
+
+    await expect(consistency.assertGeneration(before.generation)).rejects.toMatchObject({
+      reason: 'generation_changed',
+    });
+  });
+
+  it('publishes a new generation when a missing system role is created lazily', async () => {
+    const consistency = getMCPAuthorityConsistencyModule(mongoose);
+    const before = await consistency.initializeMCPAuthorityConsistency();
+
+    await getRoleByName(SystemRoles.USER);
+
+    await expect(consistency.assertGeneration(before.generation)).rejects.toMatchObject({
+      reason: 'generation_changed',
+    });
   });
 });

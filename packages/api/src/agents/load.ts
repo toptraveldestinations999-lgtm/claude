@@ -30,11 +30,16 @@ export interface LoadAgentDeps {
     userId: string,
     serverName: string,
   ) => Promise<Record<string, unknown> | null>;
+  getScopedMCPServerTools?: (params: {
+    user: { id: string; role?: string; tenantId?: string | null };
+    serverName: string;
+    serverConfig?: NonNullable<AppConfig['mcpConfig']>[string];
+  }) => Promise<Record<string, unknown> | null>;
 }
 
 export interface LoadAgentParams {
   req: {
-    user?: { id?: string };
+    user?: { id?: string; role?: string; tenantId?: string | null };
     config?: AppConfig;
     body?: {
       promptPrefix?: string;
@@ -45,6 +50,16 @@ export interface LoadAgentParams {
   agent_id: string;
   endpoint: string;
   model_parameters?: AgentModelParameters & { model?: string };
+}
+
+async function loadMCPServerTools(
+  deps: LoadAgentDeps,
+  params: Parameters<NonNullable<LoadAgentDeps['getScopedMCPServerTools']>>[0],
+): Promise<Record<string, unknown> | null> {
+  if (deps.getScopedMCPServerTools) {
+    return deps.getScopedMCPServerTools(params);
+  }
+  return deps.getMCPServerTools(params.user.id, params.serverName);
 }
 
 /**
@@ -100,7 +115,11 @@ export async function loadEphemeralAgent(
       const serverTools =
         overlayConfig && requiresEphemeralUserConnection(overlayConfig)
           ? null
-          : await deps.getMCPServerTools(userId, mcpServer);
+          : await loadMCPServerTools(deps, {
+              user: { id: userId, role: req.user?.role, tenantId: req.user?.tenantId },
+              serverName: mcpServer,
+              serverConfig: overlayConfig,
+            });
       if (!serverTools) {
         tools.push(`${mcp_all}${mcp_delimiter}${mcpServer}`);
         addedServers.add(mcpServer);

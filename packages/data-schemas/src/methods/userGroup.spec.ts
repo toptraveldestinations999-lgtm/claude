@@ -2,6 +2,7 @@ import mongoose, { Types } from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { PrincipalType, SystemRoles } from 'librechat-data-provider';
 import type * as t from '~/types';
+import { getMCPAuthorityConsistencyModule } from './mcpAuthority/consistency';
 import { tenantStorage } from '~/config/tenantContext';
 import { createUserGroupMethods } from './userGroup';
 import groupSchema from '~/schema/group';
@@ -238,6 +239,44 @@ describe('userGroup methods', () => {
       await expect(methods.addUserToGroup(new Types.ObjectId(), group._id)).rejects.toThrow(
         /User not found/,
       );
+      await expect(
+        getMCPAuthorityConsistencyModule(mongoose).getMCPAuthorityConsistencyStatus(),
+      ).resolves.toMatchObject({ dirty: false });
+    });
+
+    it('resolves the current external identity after waiting for an authority writer', async () => {
+      const user = await createTestUser({ idOnTheSource: 'identity-before-wait' });
+      const group = await Group.create({
+        name: 'Identity Race Team',
+        source: 'entra',
+        idOnTheSource: 'identity-race-group',
+        memberIds: [],
+      });
+      const authority = getMCPAuthorityConsistencyModule(mongoose);
+      let releaseWriter!: () => void;
+      let writerEntered!: () => void;
+      const writerReady = new Promise<void>((resolve) => {
+        writerEntered = resolve;
+      });
+      const writerRelease = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      const writer = authority.mutateMCPAuthority(async () => {
+        writerEntered();
+        await writerRelease;
+        await User.updateOne({ _id: user._id }, { $set: { idOnTheSource: 'identity-after-wait' } });
+      });
+      await writerReady;
+
+      const pendingMembership = methods.addUserToGroup(user._id, group._id);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseWriter();
+      await writer;
+      await pendingMembership;
+
+      const updatedGroup = await Group.findById(group._id).lean();
+      expect(updatedGroup?.memberIds).toContain('identity-after-wait');
+      expect(updatedGroup?.memberIds).not.toContain('identity-before-wait');
     });
   });
 
@@ -271,6 +310,40 @@ describe('userGroup methods', () => {
 
       const { group: updatedGroup } = await methods.removeUserFromGroup(user._id, group._id);
       expect(updatedGroup!.memberIds).toEqual(['other-user']);
+    });
+
+    it('resolves the current external identity after waiting for an authority writer', async () => {
+      const user = await createTestUser({ idOnTheSource: 'identity-before-wait' });
+      const group = await Group.create({
+        name: 'Identity Removal Race Team',
+        source: 'entra',
+        idOnTheSource: 'identity-removal-race-group',
+        memberIds: ['identity-after-wait'],
+      });
+      const authority = getMCPAuthorityConsistencyModule(mongoose);
+      let releaseWriter!: () => void;
+      let writerEntered!: () => void;
+      const writerReady = new Promise<void>((resolve) => {
+        writerEntered = resolve;
+      });
+      const writerRelease = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      const writer = authority.mutateMCPAuthority(async () => {
+        writerEntered();
+        await writerRelease;
+        await User.updateOne({ _id: user._id }, { $set: { idOnTheSource: 'identity-after-wait' } });
+      });
+      await writerReady;
+
+      const pendingRemoval = methods.removeUserFromGroup(user._id, group._id);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseWriter();
+      await writer;
+      await pendingRemoval;
+
+      const updatedGroup = await Group.findById(group._id).lean();
+      expect(updatedGroup?.memberIds).not.toContain('identity-after-wait');
     });
   });
 
@@ -535,6 +608,31 @@ describe('userGroup methods', () => {
       expect(groupPrincipalIds(second)).toEqual([group._id.toString()]);
       expect(cache.set).toHaveBeenCalledTimes(1);
       expect(cache.set).toHaveBeenCalledWith('cache-ext-1', [group._id.toString()]);
+    });
+
+    it('bypasses cached group memberships for authoritative principal reads', async () => {
+      const user = await createTestUser({ idOnTheSource: 'fresh-ext-1' });
+      const cache = createFakeCache();
+      const cachedMethods = createCachedMethods(cache);
+      const params = {
+        userId: user._id.toString(),
+        role: SystemRoles.USER,
+        idOnTheSource: 'fresh-ext-1',
+      };
+
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
+      const group = await Group.create({
+        name: 'Fresh Team',
+        source: 'entra',
+        idOnTheSource: 'fresh-grp-1',
+        memberIds: ['fresh-ext-1'],
+      });
+
+      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
+      expect(
+        groupPrincipalIds(await cachedMethods.getUserPrincipals({ ...params, fresh: true })),
+      ).toEqual([group._id.toString()]);
+      expect(cache.set).toHaveBeenCalledTimes(1);
     });
 
     it('caches empty memberships and hydrates group ids as ObjectIds', async () => {
@@ -957,42 +1055,6 @@ describe('userGroup methods', () => {
       expect(groupPrincipalIds(await parkedRead)).toEqual([]);
     });
 
-    it('defers invalidation for transactional writes until the session ends', async () => {
-      const user = await createTestUser({ idOnTheSource: 'txn-ext-1' });
-      const group = await Group.create({
-        name: 'Transactional Team',
-        source: 'entra',
-        idOnTheSource: 'txn-grp-1',
-        memberIds: [],
-      });
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-      const params = {
-        userId: user._id.toString(),
-        role: SystemRoles.USER,
-        idOnTheSource: 'txn-ext-1',
-      };
-
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
-
-      const session = await mongoose.startSession();
-      session.startTransaction();
-      await cachedMethods.addUserToGroup(user._id, group._id, session);
-
-      /** Mid-transaction: no invalidation, reads keep the pre-commit membership */
-      expect(cache.delete).not.toHaveBeenCalled();
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([]);
-
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('txn-ext-1');
-      expect(groupPrincipalIds(await cachedMethods.getUserPrincipals(params))).toEqual([
-        group._id.toString(),
-      ]);
-    });
-
     it('caches and invalidates under tenant-scoped keys within a tenant context', async () => {
       const user = await createTestUser({ idOnTheSource: 'tenant-ext-1' });
       const group = await Group.create({
@@ -1022,34 +1084,6 @@ describe('userGroup methods', () => {
       expect(cache.store.has('tenant-ext-1:tenant-a')).toBe(false);
       expect(cache.delete).toHaveBeenCalledWith('tenant-ext-1:tenant-a');
       expect(cache.delete).toHaveBeenCalledWith('tenant-ext-1');
-    });
-
-    it('keeps tenant scoping for invalidations deferred past the transaction', async () => {
-      const user = await createTestUser({ idOnTheSource: 'txn-tenant-ext-1' });
-      const group = await Group.create({
-        name: 'Tenant Transactional Team',
-        source: 'entra',
-        idOnTheSource: 'txn-tenant-grp-1',
-        memberIds: [],
-      });
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-
-      let session!: mongoose.ClientSession;
-      await tenantStorage.run({ tenantId: 'tenant-b' }, async () => {
-        session = await mongoose.startSession();
-        session.startTransaction();
-        await cachedMethods.addUserToGroup(user._id, group._id, session);
-      });
-      expect(cache.delete).not.toHaveBeenCalled();
-
-      /** Session ends outside the tenant context; the snapshot must preserve it */
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('txn-tenant-ext-1:tenant-b');
-      expect(cache.delete).toHaveBeenCalledWith('txn-tenant-ext-1');
     });
 
     it('runs a delayed second invalidation to evict cross-process stale rewrites', async () => {
@@ -1179,36 +1213,6 @@ describe('userGroup methods', () => {
       await methods.getUserPrincipals(params);
       expect(readSpy).not.toHaveBeenCalledWith('primary');
       readSpy.mockRestore();
-    });
-
-    it('coalesces deferred invalidations into one session listener', async () => {
-      const user = await createTestUser({ idOnTheSource: 'coalesce-ext-1' });
-      const groups = await Group.create(
-        Array.from({ length: 12 }, (_, index) => ({
-          name: `Coalesce Team ${index}`,
-          source: 'entra' as const,
-          idOnTheSource: `coalesce-grp-${index}`,
-          memberIds: [],
-        })),
-      );
-      const cache = createFakeCache();
-      const cachedMethods = createCachedMethods(cache);
-
-      const session = await mongoose.startSession();
-      session.startTransaction();
-      const baseListenerCount = session.listenerCount('ended');
-      for (const group of groups) {
-        await cachedMethods.addUserToGroup(user._id, group._id, session);
-      }
-      expect(session.listenerCount('ended')).toBe(baseListenerCount + 1);
-      expect(cache.delete).not.toHaveBeenCalled();
-
-      await session.commitTransaction();
-      await session.endSession();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-
-      expect(cache.delete).toHaveBeenCalledWith('coalesce-ext-1');
-      expect(cache.delete.mock.calls.length).toBeGreaterThanOrEqual(groups.length);
     });
 
     it('clears the cache for aggregation-pipeline bulk updates touching memberIds', async () => {

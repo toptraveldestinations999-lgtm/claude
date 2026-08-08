@@ -1,20 +1,31 @@
 import { logger, getTenantId } from '@librechat/data-schemas';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import type { MCPAuthorizationTokenBatchFinder, MCPToolCatalogScopeInput } from './catalog';
 import type { MCPOAuthFlowMetadata } from '~/mcp/oauth';
 import type { FlowState } from '~/flow/types';
 import type * as t from './types';
 import {
+  MCP_OBO_CONNECTION_AUTHORIZATION_IDENTITY,
+  createMCPConnectionProvenance,
+  createMCPToolCatalogSecurityPolicyIdentity,
+  getMCPAuthorizationIdentity,
+  isMCPToolCatalogFingerprintAvailable,
+  matchesMCPConnectionProvenance,
+} from './catalog';
+import {
   getMissingRuntimeBodyPlaceholderFields,
   hasRuntimeUrlPlaceholders,
   isUserSourced,
+  isOAuthServer,
   requiresEphemeralUserConnection,
   requiresOAuthMachinery,
+  shouldDetectRuntimeOAuth,
 } from './utils';
+import { mcpOptionsContainGraphTokenPlaceholder, preProcessGraphTokens } from '~/utils/graph';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { detectOAuthRequirement, MCPOAuthHandler } from '~/mcp/oauth';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
-import { preProcessGraphTokens } from '~/utils/graph';
 import { isMCPDomainAllowed } from '~/auth/domain';
 import { PENDING_STALE_MS } from '~/flow/manager';
 import { MCPConnection } from './connection';
@@ -33,9 +44,39 @@ type PendingOAuthState = {
   lastOAuthStart?: PendingOAuthStart;
 };
 
+type ConnectionScopeContext = Pick<
+  t.UserMCPConnectionOptions,
+  | 'serverName'
+  | 'user'
+  | 'customUserVars'
+  | 'requestBody'
+  | 'graphTokenResolver'
+  | 'tokenMethods'
+  | 'oboTokenResolver'
+  | 'effectiveServerConfig'
+  | 'securityPolicy'
+  | 'oauthAuthorityScope'
+  | 'authorityAuthorizationKind'
+> & { userId: string };
+
 type PendingConnection = {
   promise: Promise<MCPConnection>;
   oauth: PendingOAuthState;
+  config?: t.ParsedServerConfig;
+  context: ConnectionScopeContext;
+  authority?: {
+    scope: t.MCPToolCatalogScope;
+    authorizationKind: t.MCPConnectionProvenance['authorizationKind'];
+  };
+};
+
+type DetachedConnectionLease = {
+  teardown?: Promise<void>;
+};
+
+type RequestPendingScope = {
+  scope: t.MCPToolCatalogScope;
+  authorizationKind: t.MCPConnectionProvenance['authorizationKind'];
 };
 
 /**
@@ -50,10 +91,17 @@ export abstract class UserConnectionManager {
   public appConnections: ConnectionsRepository | null = null;
   // Connections per userId -> serverName -> connection
   protected userConnections: Map<string, Map<string, MCPConnection>> = new Map();
+  /** Concurrent force-new results that callers own until explicit or idle cleanup. */
+  protected detachedUserConnections: Map<
+    string,
+    Map<string, Map<MCPConnection, DetachedConnectionLease>>
+  > = new Map();
+
   /** Last activity timestamp for users (not per server) */
   protected userLastActivity: Map<string, number> = new Map();
   /** In-flight connection promises keyed by `userId:serverName` — coalesces concurrent attempts */
   protected pendingConnections: Map<string, PendingConnection> = new Map();
+  protected requestPendingScopes: WeakMap<Promise<unknown>, RequestPendingScope> = new WeakMap();
 
   /** Updates the last activity timestamp for a user */
   protected updateUserLastActivity(userId: string): void {
@@ -66,15 +114,68 @@ export abstract class UserConnectionManager {
 
   /** Gets or creates a connection for a specific user, coalescing concurrent attempts */
   public async getUserConnection(opts: t.UserMCPConnectionOptions): Promise<MCPConnection> {
+    return this.getUserConnectionInternal(opts, false);
+  }
+
+  /** Creates a tenant-policy-isolated connection for an otherwise app-owned server. */
+  protected async getIsolatedUserConnection(
+    opts: t.UserMCPConnectionOptions,
+  ): Promise<MCPConnection> {
+    return this.getUserConnectionInternal(opts, true);
+  }
+
+  private async getUserConnectionInternal(
+    opts: t.UserMCPConnectionOptions,
+    allowAppLevelServer: boolean,
+    returnDetached = false,
+  ): Promise<MCPConnection> {
     const { serverName, forceNew, user } = opts;
     const userId = user?.id;
     if (!userId) {
       throw new McpError(ErrorCode.InvalidRequest, `[MCP] User object missing id property`);
     }
+    if (!allowAppLevelServer && (await this.appConnections!.has(serverName))) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `[MCP][User: ${userId}] Trying to create user-specific connection for app-level server "${serverName}"`,
+      );
+    }
 
+    const authorityInputs = [
+      opts.effectiveServerConfig,
+      opts.securityPolicy,
+      opts.oauthAuthorityScope,
+      opts.authorityAuthorizationKind,
+    ];
+    const hasAnyAuthorityInput = authorityInputs.some((value) => value != null);
+    const proofBound = opts.serverConfig != null && authorityInputs.every((value) => value != null);
+    if (hasAnyAuthorityInput && !proofBound) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `[MCP][User: ${userId}][${serverName}] Incomplete proof-bound connection input.`,
+      );
+    }
     const config =
       opts.serverConfig ??
       (await MCPServersRegistry.getInstance().getServerConfig(serverName, userId));
+    const effectiveServerConfig = opts.effectiveServerConfig;
+    const securityPolicy = opts.securityPolicy;
+    const oauthAuthorityScope = opts.oauthAuthorityScope;
+    const authorityAuthorizationKind = opts.authorityAuthorizationKind;
+    const connectionScopeContext: ConnectionScopeContext = {
+      userId,
+      serverName,
+      user,
+      customUserVars: opts.customUserVars,
+      requestBody: opts.requestBody,
+      graphTokenResolver: opts.graphTokenResolver,
+      tokenMethods: opts.tokenMethods,
+      oboTokenResolver: opts.oboTokenResolver,
+      effectiveServerConfig,
+      securityPolicy,
+      oauthAuthorityScope,
+      authorityAuthorizationKind,
+    };
     const missingBodyFields = config
       ? getMissingRuntimeBodyPlaceholderFields(config, opts.requestBody)
       : [];
@@ -103,8 +204,25 @@ export abstract class UserConnectionManager {
           });
           requestScopedConnections.connections.delete(requestConnectionKey);
         } else if (await existing.isConnected()) {
-          logger.debug(`[MCP][User: ${userId}][${serverName}] Reusing request-scoped connection`);
-          return existing;
+          const provenanceCurrent =
+            !proofBound ||
+            (await this.isConnectionProvenanceCurrent(
+              existing,
+              config,
+              connectionScopeContext,
+              true,
+            ));
+          if (provenanceCurrent) {
+            logger.debug(`[MCP][User: ${userId}][${serverName}] Reusing request-scoped connection`);
+            return existing;
+          }
+          await existing.disconnect().catch((error) => {
+            logger.warn(
+              `[MCP][User: ${userId}][${serverName}] Failed to disconnect request-scoped connection with stale authority`,
+              error,
+            );
+          });
+          requestScopedConnections.connections.delete(requestConnectionKey);
         } else {
           requestScopedConnections.connections.delete(requestConnectionKey);
         }
@@ -113,7 +231,17 @@ export abstract class UserConnectionManager {
       const pending = requestScopedConnections.pending.get(requestConnectionKey) as
         | Promise<MCPConnection>
         | undefined;
-      if (pending) {
+      const pendingScope = pending ? this.requestPendingScopes.get(pending) : undefined;
+      const pendingMatches = proofBound
+        ? pendingScope != null &&
+          this.matchesIssuedScope(
+            pendingScope.scope,
+            pendingScope.authorizationKind,
+            oauthAuthorityScope!,
+            authorityAuthorizationKind!,
+          )
+        : true;
+      if (pending && pendingMatches) {
         logger.debug(
           `[MCP][User: ${userId}][${serverName}] Joining in-flight request-scoped connection attempt`,
         );
@@ -140,6 +268,12 @@ export abstract class UserConnectionManager {
         requestConnectionKey,
         connectionPromise as Promise<unknown>,
       );
+      if (proofBound) {
+        this.requestPendingScopes.set(connectionPromise, {
+          scope: oauthAuthorityScope!,
+          authorizationKind: authorityAuthorizationKind!,
+        });
+      }
 
       try {
         return await connectionPromise;
@@ -154,13 +288,67 @@ export abstract class UserConnectionManager {
     const clearCooldown = forceNew === true;
 
     const lockKey = `${userId}:${serverName}`;
-
     if (!forceNewConnection) {
       const pending = this.pendingConnections.get(lockKey);
       if (pending) {
-        logger.debug(`[MCP][User: ${userId}][${serverName}] Joining in-flight connection attempt`);
-        await this.addPendingOAuthStart(pending.oauth, opts, userId);
-        return pending.promise;
+        let pendingMatches = false;
+        if (proofBound) {
+          pendingMatches =
+            pending.authority != null &&
+            this.matchesIssuedScope(
+              pending.authority.scope,
+              pending.authority.authorizationKind,
+              oauthAuthorityScope!,
+              authorityAuthorizationKind!,
+            );
+        } else {
+          const [pendingScope, requestedScope] = await Promise.all([
+            pending.config
+              ? this.resolveCurrentConnectionScope(pending.config, pending.context)
+              : null,
+            config ? this.resolveCurrentConnectionScope(config, connectionScopeContext) : null,
+          ]);
+          const pendingProvenance = pendingScope
+            ? createMCPConnectionProvenance(pendingScope, 'user')
+            : null;
+          pendingMatches =
+            pendingProvenance != null &&
+            requestedScope != null &&
+            matchesMCPConnectionProvenance(pendingProvenance, requestedScope);
+        }
+        if (pendingMatches) {
+          logger.debug(
+            `[MCP][User: ${userId}][${serverName}] Joining in-flight connection attempt`,
+          );
+          await this.addPendingOAuthStart(pending.oauth, opts, userId);
+          const connection = await pending.promise;
+          if (this.userConnections.get(userId)?.get(serverName) !== connection) {
+            logger.info(
+              `[MCP][User: ${userId}][${serverName}] Joined connection became caller-owned; creating an isolated result`,
+            );
+            return this.getUserConnectionInternal(
+              { ...opts, serverConfig: config, forceNew: true },
+              allowAppLevelServer,
+              true,
+            );
+          }
+          const provenanceCurrent = await this.isConnectionProvenanceCurrent(
+            connection,
+            config!,
+            connectionScopeContext,
+            proofBound,
+          );
+          if (provenanceCurrent) {
+            return connection;
+          }
+        }
+        logger.info(
+          `[MCP][User: ${userId}][${serverName}] In-flight connection scope changed; creating an isolated replacement`,
+        );
+        return this.getUserConnectionInternal(
+          { ...opts, serverConfig: config, forceNew: true },
+          allowAppLevelServer,
+        );
       }
     }
 
@@ -175,10 +363,22 @@ export abstract class UserConnectionManager {
       },
       userId,
       clearCooldown,
+      returnDetached,
     );
 
     if (!forceNewConnection) {
-      this.pendingConnections.set(lockKey, { promise: connectionPromise, oauth: pendingOAuth });
+      this.pendingConnections.set(lockKey, {
+        promise: connectionPromise,
+        oauth: pendingOAuth,
+        config,
+        context: connectionScopeContext,
+        authority: proofBound
+          ? {
+              scope: oauthAuthorityScope!,
+              authorizationKind: authorityAuthorizationKind!,
+            }
+          : undefined,
+      });
     }
 
     try {
@@ -376,17 +576,30 @@ export abstract class UserConnectionManager {
       graphTokenResolver,
       ephemeralConnection = false,
       serverConfig: providedConfig,
+      effectiveServerConfig,
+      securityPolicy,
+      oauthAuthorityScope,
+      authorityAuthorizationKind,
+      refreshAuthorityLifecycle,
     }: t.UserMCPConnectionOptions,
     userId: string,
     clearCooldown: boolean,
+    returnDetached = false,
   ): Promise<MCPConnection> {
-    if (await this.appConnections!.has(serverName)) {
+    const authorityInputs = [
+      effectiveServerConfig,
+      securityPolicy,
+      oauthAuthorityScope,
+      authorityAuthorizationKind,
+    ];
+    const hasAnyAuthorityInput = authorityInputs.some((value) => value != null);
+    const proofBound = providedConfig != null && authorityInputs.every((value) => value != null);
+    if (hasAnyAuthorityInput && !proofBound) {
       throw new McpError(
         ErrorCode.InvalidRequest,
-        `[MCP][User: ${userId}] Trying to create user-specific connection for app-level server "${serverName}"`,
+        `[MCP][User: ${userId}][${serverName}] Incomplete proof-bound connection input.`,
       );
     }
-
     const config =
       providedConfig ??
       (await MCPServersRegistry.getInstance().getServerConfig(serverName, userId));
@@ -416,12 +629,38 @@ export abstract class UserConnectionManager {
             `[MCP][User: ${userId}][${serverName}] Config was updated, disconnecting stale connection`,
           );
         }
-        await this.disconnectUserConnection(userId, serverName);
+        await this.disconnectUserConnection(userId, serverName, connection);
         connection = undefined;
       } else if (await connection.isConnected()) {
-        logger.debug(`[MCP][User: ${userId}][${serverName}] Reusing active connection`);
-        this.updateUserLastActivity(userId);
-        return connection;
+        const provenanceCurrent = await this.isConnectionProvenanceCurrent(
+          connection,
+          config,
+          {
+            userId,
+            serverName,
+            user,
+            customUserVars,
+            requestBody,
+            graphTokenResolver,
+            tokenMethods,
+            oboTokenResolver,
+            effectiveServerConfig,
+            securityPolicy,
+            oauthAuthorityScope,
+            authorityAuthorizationKind,
+          },
+          proofBound,
+        );
+        if (provenanceCurrent) {
+          logger.debug(`[MCP][User: ${userId}][${serverName}] Reusing active connection`);
+          this.updateUserLastActivity(userId);
+          return connection;
+        }
+        logger.info(
+          `[MCP][User: ${userId}][${serverName}] Connection scope changed, disconnecting stale connection`,
+        );
+        await this.disconnectUserConnection(userId, serverName, connection);
+        connection = undefined;
       } else {
         // Connection exists but is not connected, attempt to remove potentially stale entry
         logger.warn(
@@ -442,32 +681,30 @@ export abstract class UserConnectionManager {
 
     // If no valid connection exists, create a new one
     logger.info(`[MCP][User: ${userId}][${serverName}] Establishing new connection`);
+    const connectionToReplace = this.userConnections.get(userId)?.get(serverName);
 
     try {
-      const runtimeConfig = await this.applyRuntimeOAuthDetection({
+      const {
+        runtimeConfig,
+        useSSRFProtection,
+        allowedDomains,
+        allowedAddresses,
+        proofBound: usesIssuedRuntime,
+      } = await this.resolveConnectionRuntimeInput({
         config,
         user,
         customUserVars,
         requestBody,
         graphTokenResolver,
-      });
-      const registry = MCPServersRegistry.getInstance();
-      const { allowedDomains, allowedAddresses, useSSRFProtection } =
-        await registry.resolveAllowlists({ userId: user?.id, role: user?.role });
-      await this.assertResolvedRuntimeConfigAllowed({
-        config: runtimeConfig,
-        user,
-        customUserVars,
-        requestBody,
-        graphTokenResolver,
-        allowedDomains,
-        allowedAddresses,
-        logPrefix: `[MCP][User: ${userId}][${serverName}]`,
+        effectiveServerConfig,
+        securityPolicy,
       });
       const basic: t.BasicConnectionOptions = {
         serverConfig: runtimeConfig,
+        declarativeServerConfig: usesIssuedRuntime ? config : undefined,
         serverName: serverName,
-        dbSourced: isUserSourced(runtimeConfig),
+        dbSourced: isUserSourced(config),
+        skipEnvProcessing: usesIssuedRuntime,
         useSSRFProtection,
         allowedDomains,
         allowedAddresses,
@@ -499,6 +736,11 @@ export abstract class UserConnectionManager {
           returnOnOAuth: returnOnOAuth,
           requestBody: requestBody,
           connectionTimeout: connectionTimeout,
+          oauthAuthorityScope,
+          authorityAuthorizationKind,
+          refreshAuthorityLifecycle,
+          effectiveServerConfig,
+          securityPolicy,
         };
       } else {
         connectionOptions = {
@@ -507,6 +749,11 @@ export abstract class UserConnectionManager {
           requestBody,
           graphTokenResolver,
           connectionTimeout,
+          oauthAuthorityScope,
+          authorityAuthorizationKind,
+          refreshAuthorityLifecycle,
+          effectiveServerConfig,
+          securityPolicy,
         };
       }
 
@@ -517,10 +764,11 @@ export abstract class UserConnectionManager {
       }
 
       if (!ephemeralConnection) {
-        if (!this.userConnections.has(userId)) {
-          this.userConnections.set(userId, new Map());
+        if (returnDetached) {
+          this.trackDetachedUserConnection(userId, serverName, connection);
+        } else {
+          await this.trackUserConnection(userId, serverName, connection, connectionToReplace);
         }
-        this.userConnections.get(userId)?.set(serverName, connection);
       }
 
       logger.info(`[MCP][User: ${userId}][${serverName}] Connection successfully established`);
@@ -537,10 +785,130 @@ export abstract class UserConnectionManager {
           disconnectError,
         );
       });
-      // Ensure cleanup even if connection attempt fails
-      this.removeUserConnection(userId, serverName);
+      if (connection) {
+        this.removeUserConnectionIfOwned(userId, serverName, connection);
+      }
       throw error; // Re-throw the error to the caller
     }
+  }
+
+  private async resolveCurrentConnectionScope(
+    config: t.ParsedServerConfig,
+    context: ConnectionScopeContext,
+    discoveryProvenance?: t.MCPConnectionProvenance | null,
+  ): Promise<MCPToolCatalogScopeInput | null> {
+    if (!isMCPToolCatalogFingerprintAvailable()) {
+      return null;
+    }
+    const {
+      userId,
+      serverName,
+      user,
+      customUserVars,
+      requestBody,
+      graphTokenResolver,
+      tokenMethods,
+      oboTokenResolver,
+    } = context;
+    const runtimeOAuthDetected =
+      discoveryProvenance?.authorizationKind === 'oauth' && shouldDetectRuntimeOAuth(config);
+    const provenanceServerConfig = runtimeOAuthDetected
+      ? { ...config, requiresOAuth: true }
+      : config;
+    const configuredOAuth = isOAuthServer(provenanceServerConfig);
+    if (configuredOAuth && !tokenMethods?.findToken) {
+      return null;
+    }
+    const batchTokenMethods = tokenMethods as
+      | { findTokens?: MCPAuthorizationTokenBatchFinder }
+      | undefined;
+    const usesObo = config.obo != null && oboTokenResolver != null && user != null;
+    let authorizationIdentity: string | null = 'none';
+    if (usesObo) {
+      authorizationIdentity = MCP_OBO_CONNECTION_AUTHORIZATION_IDENTITY;
+    } else if (configuredOAuth) {
+      authorizationIdentity = await getMCPAuthorizationIdentity({
+        userId,
+        serverName,
+        findToken: tokenMethods!.findToken!,
+        findTokens: batchTokenMethods?.findTokens,
+      });
+    }
+    if (authorizationIdentity == null) {
+      return null;
+    }
+    const registry = MCPServersRegistry.getInstance();
+    const { allowedDomains, allowedAddresses } = await registry.resolveAllowlists({
+      userId,
+      role: user?.role,
+      tenantId: user?.tenantId ?? getTenantId() ?? null,
+    });
+    const effectiveServerConfig = await this.resolveRuntimeConfig({
+      config: provenanceServerConfig,
+      user,
+      customUserVars,
+      requestBody,
+      graphTokenResolver,
+    });
+    return {
+      tenantId: user?.tenantId ?? getTenantId() ?? null,
+      userId,
+      serverName,
+      serverConfig: provenanceServerConfig,
+      effectiveServerConfig,
+      securityPolicyIdentity: createMCPToolCatalogSecurityPolicyIdentity({
+        allowedDomains,
+        allowedAddresses,
+      }),
+      customUserVars,
+      authorizationIdentity,
+    };
+  }
+
+  private async isConnectionProvenanceCurrent(
+    connection: MCPConnection,
+    config: t.ParsedServerConfig,
+    context: ConnectionScopeContext,
+    proofBound = false,
+  ): Promise<boolean> {
+    const provenance = connection.getDiscoveryProvenance();
+    if (proofBound) {
+      const scope = context.oauthAuthorityScope;
+      const authorizationKind = context.authorityAuthorizationKind;
+      return (
+        provenance != null &&
+        scope != null &&
+        authorizationKind != null &&
+        this.matchesIssuedScope(
+          provenance.scope,
+          provenance.authorizationKind,
+          scope,
+          authorizationKind,
+        )
+      );
+    }
+    if (!isMCPToolCatalogFingerprintAvailable()) {
+      return true;
+    }
+    const scope = await this.resolveCurrentConnectionScope(config, context, provenance);
+    return scope != null && matchesMCPConnectionProvenance(provenance, scope);
+  }
+
+  private matchesIssuedScope(
+    left: t.MCPToolCatalogScope,
+    leftAuthorizationKind: t.MCPConnectionProvenance['authorizationKind'],
+    right: t.MCPToolCatalogScope,
+    rightAuthorizationKind: t.MCPConnectionProvenance['authorizationKind'],
+  ): boolean {
+    return (
+      leftAuthorizationKind === rightAuthorizationKind &&
+      left.tenant === right.tenant &&
+      left.principal === right.principal &&
+      left.server === right.server &&
+      left.policy === right.policy &&
+      left.config === right.config &&
+      left.credentials === right.credentials
+    );
   }
 
   /**
@@ -628,6 +996,115 @@ export abstract class UserConnectionManager {
     return resolvedConfig;
   }
 
+  protected async assertExactRuntimeConfigAllowed({
+    effectiveConfig,
+    securityPolicy,
+    logPrefix,
+  }: {
+    effectiveConfig: t.ParsedServerConfig;
+    securityPolicy: NonNullable<t.UserConnectionContext['securityPolicy']>;
+    logPrefix: string;
+  }): Promise<void> {
+    if (mcpOptionsContainGraphTokenPlaceholder(effectiveConfig)) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `${logPrefix} Graph credentials were not materialized by the MCP authority resolver.`,
+      );
+    }
+    if (!effectiveConfig.url) {
+      return;
+    }
+    if (hasRuntimeUrlPlaceholders(effectiveConfig)) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `${logPrefix} Runtime URL still contains unresolved MCP placeholders after resolution.`,
+      );
+    }
+    if (
+      !(await isMCPDomainAllowed(
+        effectiveConfig,
+        securityPolicy.allowedDomains,
+        securityPolicy.allowedAddresses,
+      ))
+    ) {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        `${logPrefix} Resolved MCP server URL is not allowed by the configured domain policy.`,
+      );
+    }
+  }
+
+  private async resolveConnectionRuntimeInput({
+    config,
+    user,
+    customUserVars,
+    requestBody,
+    graphTokenResolver,
+    effectiveServerConfig,
+    securityPolicy,
+  }: {
+    config: t.ParsedServerConfig;
+    user?: t.UserMCPConnectionOptions['user'];
+    customUserVars?: Record<string, string>;
+    requestBody?: t.UserMCPConnectionOptions['requestBody'];
+    graphTokenResolver?: t.UserMCPConnectionOptions['graphTokenResolver'];
+    effectiveServerConfig?: t.ParsedServerConfig;
+    securityPolicy?: t.UserConnectionContext['securityPolicy'];
+  }): Promise<{
+    runtimeConfig: t.MCPOptions;
+    useSSRFProtection: boolean;
+    allowedDomains?: string[] | null;
+    allowedAddresses?: string[] | null;
+    proofBound: boolean;
+  }> {
+    if (effectiveServerConfig && securityPolicy) {
+      await this.assertExactRuntimeConfigAllowed({
+        effectiveConfig: effectiveServerConfig,
+        securityPolicy,
+        logPrefix: `[MCP][User: ${user?.id}][${config.url}]`,
+      });
+      return {
+        runtimeConfig: effectiveServerConfig,
+        useSSRFProtection: securityPolicy.useSSRFProtection,
+        allowedDomains: securityPolicy.allowedDomains,
+        allowedAddresses: securityPolicy.allowedAddresses,
+        proofBound: true,
+      };
+    }
+
+    const runtimeConfig = await this.applyRuntimeOAuthDetection({
+      config,
+      user,
+      customUserVars,
+      requestBody,
+      graphTokenResolver,
+    });
+    const registry = MCPServersRegistry.getInstance();
+    const { allowedDomains, allowedAddresses, useSSRFProtection } =
+      await registry.resolveAllowlists({
+        userId: user?.id,
+        role: user?.role,
+        tenantId: user?.tenantId ?? getTenantId() ?? null,
+      });
+    await this.assertResolvedRuntimeConfigAllowed({
+      config: runtimeConfig,
+      user,
+      customUserVars,
+      requestBody,
+      graphTokenResolver,
+      allowedDomains,
+      allowedAddresses,
+      logPrefix: `[MCP][User: ${user?.id}][${config.url}]`,
+    });
+    return {
+      runtimeConfig,
+      useSSRFProtection,
+      allowedDomains,
+      allowedAddresses,
+      proofBound: false,
+    };
+  }
+
   private async applyRuntimeOAuthDetection({
     config,
     user,
@@ -641,11 +1118,7 @@ export abstract class UserConnectionManager {
     requestBody?: t.UserMCPConnectionOptions['requestBody'];
     graphTokenResolver?: t.UserMCPConnectionOptions['graphTokenResolver'];
   }): Promise<t.ParsedServerConfig> {
-    if (
-      config.requiresOAuth != null ||
-      (config.apiKey != null && config.oauth == null) ||
-      !hasRuntimeUrlPlaceholders(config)
-    ) {
+    if (!shouldDetectRuntimeOAuth(config)) {
       return config;
     }
 
@@ -668,6 +1141,7 @@ export abstract class UserConnectionManager {
     const { allowedDomains, allowedAddresses } = await registry.resolveAllowlists({
       userId: user?.id,
       role: user?.role,
+      tenantId: user?.tenantId ?? getTenantId() ?? null,
     });
     const allowed = await isMCPDomainAllowed(resolvedConfig, allowedDomains, allowedAddresses);
     if (!allowed) {
@@ -702,33 +1176,218 @@ export abstract class UserConnectionManager {
       userMap.delete(serverName);
       if (userMap.size === 0) {
         this.userConnections.delete(userId);
-        // Only remove user activity timestamp if all connections are gone
-        this.userLastActivity.delete(userId);
+        if (!this.detachedUserConnections.has(userId)) {
+          this.userLastActivity.delete(userId);
+        }
       }
     }
 
     logger.debug(`[MCP][User: ${userId}][${serverName}] Removed connection entry.`);
   }
 
-  /** Disconnects and removes a specific user connection */
-  public async disconnectUserConnection(userId: string, serverName: string): Promise<void> {
-    this.pendingConnections.delete(`${userId}:${serverName}`);
+  private removeUserConnectionIfOwned(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+  ): void {
+    if (this.userConnections.get(userId)?.get(serverName) !== connection) {
+      return;
+    }
+    this.removeUserConnection(userId, serverName);
+  }
+
+  private trackDetachedUserConnection(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+  ): void {
+    let serverMap = this.detachedUserConnections.get(userId);
+    if (!serverMap) {
+      serverMap = new Map();
+      this.detachedUserConnections.set(userId, serverMap);
+    }
+    let connections = serverMap.get(serverName);
+    if (!connections) {
+      connections = new Map();
+      serverMap.set(serverName, connections);
+    }
+    connections.set(connection, {});
+  }
+
+  private removeDetachedUserConnection(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+    expectedLease?: DetachedConnectionLease,
+  ): void {
+    const serverMap = this.detachedUserConnections.get(userId);
+    if (!serverMap) {
+      return;
+    }
+    const connections = serverMap.get(serverName);
+    if (!connections) {
+      return;
+    }
+    const lease = connections.get(connection);
+    if (!lease || (expectedLease && lease !== expectedLease)) {
+      return;
+    }
+    connections.delete(connection);
+    if (connections.size === 0) {
+      serverMap.delete(serverName);
+    }
+    if (serverMap.size === 0) {
+      this.detachedUserConnections.delete(userId);
+      if (!this.userConnections.has(userId)) {
+        this.userLastActivity.delete(userId);
+      }
+    }
+  }
+
+  /** Releases a concurrent force-new result without disturbing the connection that owns the slot. */
+  public async releaseDetachedUserConnection(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+  ): Promise<boolean> {
+    return this.closeDetachedUserConnection(userId, serverName, connection);
+  }
+
+  private async closeDetachedUserConnection(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+  ): Promise<boolean> {
+    const lease = this.detachedUserConnections.get(userId)?.get(serverName)?.get(connection);
+    if (!lease) {
+      return false;
+    }
+    if (lease.teardown) {
+      await lease.teardown;
+      return true;
+    }
+    const teardown = connection.disconnect();
+    lease.teardown = teardown;
+    try {
+      await teardown;
+      this.removeDetachedUserConnection(userId, serverName, connection, lease);
+      return true;
+    } catch (error) {
+      if (lease.teardown === teardown) {
+        lease.teardown = undefined;
+      }
+      throw error;
+    }
+  }
+
+  private async trackUserConnection(
+    userId: string,
+    serverName: string,
+    connection: MCPConnection,
+    expectedConnection?: MCPConnection,
+  ): Promise<void> {
+    let userMap = this.userConnections.get(userId);
+    if (!userMap) {
+      userMap = new Map();
+      this.userConnections.set(userId, userMap);
+    }
+    const displacedConnection = userMap.get(serverName);
+    if (displacedConnection !== expectedConnection) {
+      this.trackDetachedUserConnection(userId, serverName, connection);
+      logger.info(
+        `[MCP][User: ${userId}][${serverName}] Returning concurrent scoped connection with detached lifecycle`,
+      );
+      return;
+    }
+    userMap.set(serverName, connection);
+    if (!displacedConnection || displacedConnection === connection) {
+      return;
+    }
+    try {
+      await displacedConnection.disconnect();
+    } catch (error) {
+      logger.warn(
+        `[MCP][User: ${userId}][${serverName}] Failed to disconnect displaced scoped connection`,
+        error,
+      );
+    }
+  }
+
+  /** Disconnects and removes a specific user connection. */
+  public async disconnectUserConnection(
+    userId: string,
+    serverName: string,
+    expectedConnection?: MCPConnection,
+  ): Promise<void> {
     const userMap = this.userConnections.get(userId);
     const connection = userMap?.get(serverName);
+    if (expectedConnection && connection !== expectedConnection) {
+      await this.closeDetachedUserConnection(userId, serverName, expectedConnection);
+      return;
+    }
+    if (!expectedConnection) {
+      this.pendingConnections.delete(`${userId}:${serverName}`);
+    }
     if (connection) {
       logger.info(`[MCP][User: ${userId}][${serverName}] Disconnecting...`);
       await connection.disconnect();
-      this.removeUserConnection(userId, serverName);
+      this.removeUserConnectionIfOwned(userId, serverName, connection);
     }
+    if (expectedConnection) {
+      return;
+    }
+    const detachedConnections = Array.from(
+      this.detachedUserConnections.get(userId)?.get(serverName)?.keys() ?? [],
+    );
+    for (const detachedConnection of detachedConnections) {
+      await this.closeDetachedUserConnection(userId, serverName, detachedConnection);
+    }
+  }
+
+  /** Disconnects only the connection that produced the rejected discovery result. */
+  public async disconnectUserConnectionIfProvenanceMatches(
+    userId: string,
+    serverName: string,
+    expectedProvenance: t.MCPConnectionProvenance | null,
+  ): Promise<void> {
+    const connection = this.userConnections.get(userId)?.get(serverName);
+    const currentProvenance = connection?.getDiscoveryProvenance() ?? null;
+    if (!connection || !this.hasSameConnectionProvenance(currentProvenance, expectedProvenance)) {
+      return;
+    }
+    await this.disconnectUserConnection(userId, serverName, connection);
+  }
+
+  private hasSameConnectionProvenance(
+    left: t.MCPConnectionProvenance | null,
+    right: t.MCPConnectionProvenance | null,
+  ): boolean {
+    return (
+      left != null &&
+      right != null &&
+      left.version === right.version &&
+      left.principalKind === right.principalKind &&
+      left.authorizationKind === right.authorizationKind &&
+      left.scope.tenant === right.scope.tenant &&
+      left.scope.principal === right.scope.principal &&
+      left.scope.server === right.scope.server &&
+      left.scope.policy === right.scope.policy &&
+      left.scope.config === right.scope.config &&
+      left.scope.credentials === right.scope.credentials
+    );
   }
 
   /** Disconnects and removes all connections for a specific user */
   public async disconnectUserConnections(userId: string): Promise<void> {
     const userMap = this.userConnections.get(userId);
+    const detachedServerMap = this.detachedUserConnections.get(userId);
     const disconnectPromises: Promise<void>[] = [];
-    if (userMap) {
+    if (userMap || detachedServerMap) {
       logger.info(`[MCP][User: ${userId}] Disconnecting all servers...`);
-      const userServers = Array.from(userMap.keys());
+      const userServers = new Set([
+        ...(userMap?.keys() ?? []),
+        ...(detachedServerMap?.keys() ?? []),
+      ]);
       for (const serverName of userServers) {
         disconnectPromises.push(
           this.disconnectUserConnection(userId, serverName).catch((error) => {
@@ -790,8 +1449,16 @@ export abstract class UserConnectionManager {
     for (const serverMap of this.userConnections.values()) {
       totalConnections += serverMap.size;
     }
+    for (const serverMap of this.detachedUserConnections.values()) {
+      for (const connections of serverMap.values()) {
+        totalConnections += connections.size;
+      }
+    }
     return {
-      trackedUsers: this.userConnections.size,
+      trackedUsers: new Set([
+        ...this.userConnections.keys(),
+        ...this.detachedUserConnections.keys(),
+      ]).size,
       totalConnections,
       activityEntries: this.userLastActivity.size,
       appConnectionCount: this.appConnections?.getConnectionCount() ?? 0,

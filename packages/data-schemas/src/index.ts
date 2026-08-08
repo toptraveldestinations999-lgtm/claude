@@ -30,12 +30,14 @@ export {
   MAX_AUDIT_VERIFY_ROWS,
   MAX_TOOL_FAVORITES,
   MCPAuthorityProofError,
+  MCP_AUTHORITY_PROOF_COLLECTIONS,
   MAX_MCP_AUTHORITY_TARGETS,
   createMCPAuthorityBootRevision,
   createMCPAuthorityConfigSourceRevision,
   createMCPAuthorityCredentialRevision,
   createMCPAuthorityDatabaseSourceRevision,
   digestMCPAuthorityValue,
+  getMCPAuthorityConsistencyModule,
 } from './methods';
 export { FAVORITE_ITEM_TYPES } from './types/favorite';
 export type * from './types';
@@ -66,7 +68,10 @@ export {
 export type { TenantContext } from './config/tenantContext';
 export {
   MCPServerNameMigrationError,
+  MCPAuthorityReadinessError,
+  assertMCPAuthorityReadiness,
   createMCPAuthorityLookupIndexes,
+  createMCPAuthorityProofCollections,
   dropSupersededTenantIndexes,
   dropSupersededPromptGroupIndexes,
   backfillMCPServerNormalizedNames,

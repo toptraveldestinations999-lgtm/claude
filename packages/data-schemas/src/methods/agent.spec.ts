@@ -10,6 +10,8 @@ import {
   EToolResources,
   Constants,
   actionDelimiter,
+  AUTH_USER_DOC_BY_ID_PREFIX,
+  CacheKeys,
 } from 'librechat-data-provider';
 import type {
   UpdateWithAggregationPipeline,
@@ -18,6 +20,7 @@ import type {
   UpdateQuery,
 } from 'mongoose';
 import type { IAgent, IAclEntry, IUser, IAccessRole } from '..';
+import { getMCPAuthorityConsistencyModule } from './mcpAuthority/consistency';
 import { createAgentMethods, type AgentMethods } from './agent';
 import { createAclEntryMethods } from './aclEntry';
 import { createModels } from '~/models';
@@ -134,6 +137,38 @@ afterAll(async () => {
 describe('Agent Methods', () => {
   beforeEach(() => {
     externalSkillIds.clear();
+  });
+
+  describe('MCP authority consistency', () => {
+    beforeEach(async () => {
+      await Agent.deleteMany({});
+    });
+
+    test('publishes only for agent writes that change MCP authority inputs', async () => {
+      const consistency = getMCPAuthorityConsistencyModule(mongoose);
+      const initial = await consistency.initializeMCPAuthorityConsistency();
+      const { agentId, authorId } = createTestIds();
+
+      await createAgent({
+        id: agentId,
+        name: 'Unlinked Agent',
+        provider: 'test',
+        model: 'test-model',
+        author: authorId,
+      });
+      await expect(consistency.assertGeneration(initial.generation)).resolves.toBeUndefined();
+
+      await updateAgent({ id: agentId }, { name: 'Still Unlinked' });
+      await expect(consistency.assertGeneration(initial.generation)).resolves.toBeUndefined();
+
+      await updateAgent(
+        { id: agentId },
+        { tools: [`search${Constants.mcp_delimiter}authority-server`] },
+      );
+      await expect(consistency.assertGeneration(initial.generation)).rejects.toMatchObject({
+        reason: 'generation_changed',
+      });
+    });
   });
 
   describe('Agent Resource File Operations', () => {
@@ -1091,6 +1126,55 @@ describe('Agent Methods', () => {
       expect(
         user2After!.favorites!.some((f: Record<string, unknown>) => f.agentId === agentId),
       ).toBe(false);
+    });
+
+    test('invalidates cached auth-user documents after pruning favorites', async () => {
+      const previousCacheMode = process.env.AUTH_USER_CACHE_MODE;
+      process.env.AUTH_USER_CACHE_MODE = 'on';
+      const agentId = `agent_${uuidv4()}`;
+      const userId = new mongoose.Types.ObjectId();
+      const indexKey = `${AUTH_USER_DOC_BY_ID_PREFIX}:${userId.toString()}`;
+      const cache = {
+        get: jest.fn(async (key: string) =>
+          key === indexKey ? ['cached-auth-user-document'] : undefined,
+        ),
+        set: jest.fn(async () => undefined),
+        delete: jest.fn(async () => undefined),
+      };
+      const cachedMethods = createAgentMethods(mongoose, {
+        removeAllPermissions: async () => undefined,
+        getActions,
+        getSoleOwnedResourceIds: async () => [],
+        getCache: jest.fn((key) => (key === CacheKeys.AUTH_USER_DOC ? cache : undefined)),
+      });
+      await createAgent({
+        id: agentId,
+        name: 'Cached Favorite Agent',
+        provider: 'test',
+        model: 'test-model',
+        author: new mongoose.Types.ObjectId(),
+      });
+      await User.create({
+        _id: userId,
+        name: 'Cached User',
+        email: `cached-${uuidv4()}@example.com`,
+        provider: 'openid',
+        favorites: [{ agentId }],
+      });
+
+      try {
+        await cachedMethods.deleteAgent({ id: agentId });
+      } finally {
+        if (previousCacheMode === undefined) {
+          delete process.env.AUTH_USER_CACHE_MODE;
+        } else {
+          process.env.AUTH_USER_CACHE_MODE = previousCacheMode;
+        }
+      }
+
+      expect(cache.get).toHaveBeenCalledWith(indexKey);
+      expect(cache.delete).toHaveBeenCalledWith('cached-auth-user-document');
+      expect(cache.delete).toHaveBeenCalledWith(indexKey);
     });
 
     test('should preserve other agents in database when one agent is deleted', async () => {

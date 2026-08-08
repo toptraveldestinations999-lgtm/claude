@@ -1,5 +1,4 @@
 import type { MCPOptions, TCustomConfig } from 'librechat-data-provider';
-import type { ClientSession } from 'mongoose';
 
 export const MCP_AUTHORITY_PROOF_VERSION = 1 as const;
 
@@ -13,6 +12,7 @@ export interface MCPAuthorityBootRevision {
 interface MCPAuthorityTargetBase {
   readonly serverName: string;
   readonly sourceRevision: string;
+  readonly configSourceRevision: string;
   readonly expectedCredentialRevision: string;
   readonly expectedOAuthGrantGeneration: string | null;
   readonly resolvedConfig: MCPOptions;
@@ -31,7 +31,6 @@ export interface MCPAuthorityResolveInput {
   readonly tenantId?: string;
   readonly boot: MCPAuthorityBootRevision;
   readonly targets: readonly MCPAuthorityTargetInput[];
-  readonly session?: ClientSession;
 }
 
 export interface MCPAuthorityUserProof {
@@ -77,6 +76,7 @@ export interface MCPAuthoritySharedProofV1 {
   readonly boot: MCPAuthorityBootRevision;
   readonly groupsRevision: string;
   readonly configsRevision: string;
+  readonly configSourceRevision: string;
   readonly revision: string;
 }
 
@@ -103,6 +103,8 @@ export interface MCPAuthorityServerProofV1 {
 
 export interface MCPAuthorityProofV1 {
   readonly version: typeof MCP_AUTHORITY_PROOF_VERSION;
+  readonly generation: number;
+  readonly validUntil: string | null;
   readonly shared: MCPAuthoritySharedProofV1;
   readonly servers: readonly MCPAuthorityServerProofV1[];
   readonly revision: string;
@@ -111,7 +113,6 @@ export interface MCPAuthorityProofV1 {
 export interface MCPAuthorityAssertInput {
   readonly proofs: MCPAuthorityProofV1 | readonly MCPAuthorityProofV1[];
   readonly boot: MCPAuthorityBootRevision;
-  readonly session?: ClientSession;
 }
 
 export interface MCPAuthorityDatabaseMethods {
@@ -126,6 +127,7 @@ export type MCPAuthorityImmutableConfig = Readonly<
 export type MCPAuthorityRejectionReason =
   | 'malformed_input'
   | 'proof_unavailable'
+  | 'authority_changed'
   | 'user_revoked'
   | 'principal_changed'
   | 'groups_changed'
