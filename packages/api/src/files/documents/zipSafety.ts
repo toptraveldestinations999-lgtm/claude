@@ -18,6 +18,29 @@ const DEFAULT_MAX_TOTAL_BYTES = 100 * megabyte;
 const DEFAULT_MAX_ENTRY_BYTES = 25 * megabyte;
 
 /**
+ * Default per-archive entry-count cap. Neither byte cap bounds how many
+ * entries an archive may hold, yet every entry costs an openReadStream
+ * plus an inflate teardown no matter how little it decompresses to:
+ * 20,000 one-byte entries are 1.87MB on disk and 20,000 decompressed
+ * bytes, comfortably inside both byte caps, but take 835ms to walk
+ * (0.042ms/entry), so a 15MB upload buys roughly 6.7s of CPU. Real
+ * office documents are orders of magnitude below that: the largest
+ * fixture here (a 3-slide deck.pptx) holds 42 entries, the DOCX
+ * fixtures 9-19, and even a 700-slide deck carrying per-slide notes,
+ * rels and media stays under 4,000.
+ */
+const DEFAULT_MAX_ENTRIES = 4096;
+
+/** End-Of-Central-Directory record signature, `PK\x05\x06`. */
+const EOCD_SIGNATURE = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+
+/** Fixed size of the EOCD record, before its variable-length comment. */
+const EOCD_RECORD_BYTES = 22;
+
+/** Largest legal EOCD tail: the fixed record plus a 65535-byte comment. */
+const EOCD_SCAN_BYTES = EOCD_RECORD_BYTES + 65535;
+
+/**
  * Tag-distinct error so callers (e.g. the office HTML producers and the
  * RAG document parser) can distinguish a refused zip-bomb from generic
  * parse failures and emit a sensible "file too large to preview" UI
@@ -36,6 +59,8 @@ export interface ZipSafetyOptions {
   maxTotalBytes?: number;
   /** Per-entry decompressed-byte cap. */
   maxEntryBytes?: number;
+  /** Per-archive entry-count cap. */
+  maxEntries?: number;
   /** Filename for error messages — does not need to match disk. */
   name?: string;
 }
@@ -53,7 +78,8 @@ export interface ZipSafetyOptions {
  * validator's own memory footprint is bounded by yauzl's stream
  * buffer regardless of payload size. CPU is bounded by `maxTotalBytes`
  * — once the cap fires, the underlying read stream is destroyed and
- * decompression stops.
+ * decompression stops. The `maxEntries` cap bounds the
+ * per-entry stream setup that inflated bytes alone never account for.
  *
  * Throws `ZipBombError` on cap violation; throws plain `Error` on a
  * malformed ZIP. Resolves with `void` when the archive is fully walked
@@ -62,6 +88,7 @@ export interface ZipSafetyOptions {
 export function assertSafeZipSize(buffer: Buffer, options: ZipSafetyOptions = {}): Promise<void> {
   const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const maxEntryBytes = options.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
   const label = options.name ?? 'archive';
 
   return new Promise((resolve, reject) => {
@@ -93,6 +120,19 @@ export function assertSafeZipSize(buffer: Buffer, options: ZipSafetyOptions = {}
           resolve();
         }
       };
+
+      /* Refused before the first `readEntry`, so an over-long archive
+       * costs nothing beyond opening it. Unlike `uncompressedSize`, the
+       * declared entry count is safe to trust here: it is exactly the
+       * number of entries yauzl will emit before ending the walk, so
+       * understating it only buys the attacker less work, never more. */
+      if (zipfile.entryCount > maxEntries) {
+        return finish(
+          new ZipBombError(
+            `${label}: entry count (${zipfile.entryCount}) exceeds the ${maxEntries}-entry cap (zip bomb suspected)`,
+          ),
+        );
+      }
 
       zipfile.readEntry();
 
@@ -162,4 +202,60 @@ export function assertSafeZipSize(buffer: Buffer, options: ZipSafetyOptions = {}
       zipfile.on('error', (zipErr: Error) => finish(zipErr));
     });
   });
+}
+
+/**
+ * Detects a ZIP archive the way the consuming parsers do: by locating the
+ * End-Of-Central-Directory record from the tail.
+ *
+ * Testing the leading `PK` magic bytes is not enough. Real zip readers (anydoc's
+ * Rust zip crate, SheetJS) seek the EOCD backwards from the end of the file and
+ * tolerate arbitrary prepended data; that is how self-extracting archives work.
+ * Prepending a few junk bytes to a zip bomb therefore makes a magic-byte test
+ * report "not a zip" while the parser still happily inflates it.
+ *
+ * Candidate signatures are confirmed by checking that the record's declared
+ * comment length runs exactly to the end of the buffer, so a stray `PK\x05\x06`
+ * inside an unrelated binary (a `.xls` CFB container, say) is not mistaken for
+ * an archive.
+ */
+export function isZipArchive(buffer: Buffer): boolean {
+  if (buffer.length < EOCD_RECORD_BYTES) {
+    return false;
+  }
+  const tail =
+    buffer.length > EOCD_SCAN_BYTES ? buffer.subarray(buffer.length - EOCD_SCAN_BYTES) : buffer;
+
+  let index = tail.lastIndexOf(EOCD_SIGNATURE, tail.length - EOCD_RECORD_BYTES);
+  while (index >= 0) {
+    if (index + EOCD_RECORD_BYTES + tail.readUInt16LE(index + 20) === tail.length) {
+      return true;
+    }
+    if (index === 0) {
+      return false;
+    }
+    index = tail.lastIndexOf(EOCD_SIGNATURE, index - 1);
+  }
+  return false;
+}
+
+/**
+ * Runs the decompression guard only when the buffer really is a ZIP.
+ *
+ * Detection and enforcement have to stay welded together. Once the tail says
+ * "archive", a validator failure is a rejection and never a fall-through: yauzl
+ * does not compensate for the offset shift that prepended bytes introduce, so a
+ * padded bomb surfaces here as a malformed-central-directory error, and passing
+ * that to the parser would hand it exactly the file the guard exists to stop.
+ * Non-archives (`.xls` is CFB, not ZIP) skip the validator entirely, which is
+ * why the check cannot simply be made unconditional.
+ */
+export async function assertSafeZipSizeIfArchive(
+  buffer: Buffer,
+  options: ZipSafetyOptions = {},
+): Promise<void> {
+  if (!isZipArchive(buffer)) {
+    return;
+  }
+  await assertSafeZipSize(buffer, options);
 }

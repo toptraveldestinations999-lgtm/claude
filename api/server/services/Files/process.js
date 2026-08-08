@@ -16,6 +16,7 @@ const {
   removeNullishValues,
   isAssistantsEndpoint,
   getEndpointFileConfig,
+  documentParserSources,
   documentParserMimeTypes,
   isPermissiveMimeConfig,
 } = require('librechat-data-provider');
@@ -26,6 +27,8 @@ const {
   processAudioFile,
   sendUploadSuccess,
   getStorageMetadata,
+  annotateMissingPages,
+  summarizeMissingPages,
   sweepExpiredFiles: sweepExpiredFilesWithDeps,
   startExpiredFileSweep: startExpiredFileSweepWithDeps,
 } = require('@librechat/api');
@@ -70,6 +73,18 @@ const createSanitizedUploadWrapper = (uploadFunction) => {
 };
 
 const hasCodeEnvRef = (file) => file?.metadata?.codeEnvRef != null;
+
+const genericMimeTypes = new Set(['application/octet-stream', 'binary/octet-stream']);
+
+const resolveEffectiveMimeType = (file) => {
+  const declared = (file?.mimetype ?? '').split(';')[0].trim().toLowerCase();
+  if (!genericMimeTypes.has(declared)) {
+    return declared;
+  }
+  return mime.getType(file?.originalname ?? '') ?? declared;
+};
+
+const isZipBombError = (err) => err?.code === 'ZIP_BOMB' || err?.name === 'ZipBombError';
 
 const isMissingStorageError = (err) => {
   const code = err?.code ?? err?.status ?? err?.statusCode ?? err?.response?.status;
@@ -796,13 +811,21 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
 
     const fileConfig = mergeFileConfig(appConfig.fileConfig);
 
+    const effectiveMimeType = resolveEffectiveMimeType(file);
+    const parserMimeTypes =
+      fileConfig.documentParser?.supportedMimeTypes || documentParserMimeTypes;
+    const isKnownDocumentType = fileConfig.checkType(effectiveMimeType, documentParserMimeTypes);
+
     const shouldUseConfiguredOCR =
       appConfig?.ocr != null &&
-      fileConfig.checkType(file.mimetype, fileConfig.ocr?.supportedMimeTypes || []);
+      fileConfig.checkType(effectiveMimeType, fileConfig.ocr?.supportedMimeTypes || []);
 
-    const isDocumentParserEligible = documentParserMimeTypes.some((regex) =>
-      regex.test(file.mimetype),
-    );
+    /* Admin file config wins over the parser's own defaults. `fileConfig.documentParser`
+     * falls back to `documentParserMimeTypes` when unconfigured, so this keeps the
+     * built-in behavior while giving operators the same override they already have for
+     * `fileConfig.ocr` and `fileConfig.text`. Each provider still validates the type it
+     * receives, which is what turns an unroutable file into a named error. */
+    const isDocumentParserEligible = fileConfig.checkType(effectiveMimeType, parserMimeTypes);
 
     /**
      * When an admin narrows `fileConfig.text.supportedMimeTypes` to a non-permissive allowlist that
@@ -815,30 +838,21 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       !!process.env.RAG_API_URL &&
       isDocumentParserEligible &&
       !isPermissiveMimeConfig(fileConfig.text?.supportedMimeTypes) &&
-      fileConfig.checkType(file.mimetype, fileConfig.text?.supportedMimeTypes || []);
+      fileConfig.checkType(effectiveMimeType, fileConfig.text?.supportedMimeTypes || []);
 
-    const shouldUseDocumentParser =
-      !shouldUseConfiguredOCR && !shouldUseConfiguredText && isDocumentParserEligible;
-
-    const shouldUseOCR = shouldUseConfiguredOCR || shouldUseDocumentParser;
+    const shouldUseDocumentParser = !shouldUseConfiguredText && isDocumentParserEligible;
 
     const resolveDocumentText = async () => {
-      if (shouldUseConfiguredOCR) {
-        try {
-          const ocrStrategy = appConfig?.ocr?.strategy ?? FileSources.document_parser;
-          const { handleFileUpload } = getStrategyFunctions(ocrStrategy);
-          return await handleFileUpload({ req, file, loadAuthValues });
-        } catch (err) {
-          logger.error(
-            `[processAgentFileUpload] Configured OCR failed for "${file.originalname}", falling back to document_parser:`,
-            err,
-          );
-        }
+      if (!isDocumentParserEligible) {
+        return;
       }
       try {
         const { handleFileUpload } = getStrategyFunctions(FileSources.document_parser);
         return await handleFileUpload({ req, file, loadAuthValues });
       } catch (err) {
+        if (isZipBombError(err)) {
+          throw err;
+        }
         logger.error(
           `[processAgentFileUpload] Document parser failed for "${file.originalname}":`,
           err,
@@ -846,23 +860,108 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
       }
     };
 
-    if (shouldUseConfiguredOCR && !(await checkCapability(req, AgentCapabilities.ocr))) {
-      throw new Error('OCR capability is not enabled for Agents');
-    }
-
-    if (shouldUseOCR) {
-      const ocrResult = await resolveDocumentText();
-      if (ocrResult) {
-        const { text, bytes, filepath: ocrFileURL } = ocrResult;
-        return await createTextFile({ text, bytes, filepath: ocrFileURL });
+    const resolveConfiguredOCR = async ({ throwOnMissingCapability = true } = {}) => {
+      if (!shouldUseConfiguredOCR) {
+        return;
       }
+      if (!(await checkCapability(req, AgentCapabilities.ocr))) {
+        if (throwOnMissingCapability) {
+          throw new Error('OCR capability is not enabled for Agents');
+        }
+        return;
+      }
+      try {
+        const ocrStrategy = appConfig?.ocr?.strategy ?? FileSources.mistral_ocr;
+        const { handleFileUpload } = getStrategyFunctions(ocrStrategy);
+        return await handleFileUpload({ req, file, loadAuthValues });
+      } catch (err) {
+        logger.error(
+          `[processAgentFileUpload] Configured OCR failed for "${file.originalname}":`,
+          err,
+        );
+      }
+    };
+
+    /**
+     * Single entry point for every extraction result, so the OCR branch and the RAG
+     * fallback below store the same shape: omitted pages are always logged, annotated
+     * into the text and reflected in the byte count.
+     *
+     * Local parser output keeps the document's real MIME type. Storing the default
+     * `text/plain` there would discard what kind of file this was, and every
+     * extracted-text affordance in the client keys on that type. Configured OCR keeps
+     * `text/plain`: its supported types include images, and an `image/*` record whose
+     * `filepath` is a marker string, not a URL, renders as a broken thumbnail.
+     *
+     * Model routing is unaffected either way: parsed records are short-circuited on
+     * `source === text` both in `filterFilesByEndpointConfig` (packages/api/src/files/filter.ts,
+     * which runs first, during agent initialization) and in `BaseClient#categorizeAttachments`,
+     * before any type-based categorization.
+     *
+     * @param {MistralOCRUploadResult} result
+     * @return {Promise<void>}
+     */
+    const createDocumentTextFile = async ({ text, bytes, filepath, pagesNeedingOcr }) => {
+      if (pagesNeedingOcr?.length) {
+        const pageSummary = summarizeMissingPages(pagesNeedingOcr);
+        logger.warn(
+          `[processAgentFileUpload] "${file.originalname}" has no extractable text on page(s) ${pageSummary}; those pages were omitted.`,
+        );
+      }
+      const annotated = annotateMissingPages(text, pagesNeedingOcr);
+      return await createTextFile({
+        text: annotated,
+        bytes: annotated === text ? bytes : Buffer.byteLength(annotated, 'utf8'),
+        filepath,
+        type: documentParserSources.has(filepath) ? effectiveMimeType : undefined,
+      });
+    };
+
+    if (shouldUseDocumentParser) {
+      const localResult = await resolveDocumentText();
+      const hasLocalText = !!localResult?.text?.trim();
+      const localNeedsOCR = !hasLocalText || !!localResult?.pagesNeedingOcr?.length;
+
+      if (hasLocalText && !localNeedsOCR) {
+        return await createDocumentTextFile(localResult);
+      }
+
+      if (localNeedsOCR && shouldUseConfiguredOCR) {
+        const ocrResult = await resolveConfiguredOCR({
+          throwOnMissingCapability: !hasLocalText,
+        });
+        if (ocrResult?.text?.trim()) {
+          return await createDocumentTextFile(ocrResult);
+        }
+      }
+
+      /* A partially readable PDF is still useful when OCR is unavailable or fails.
+       * Persist the local text with its missing-page notice instead of discarding it. */
+      if (hasLocalText) {
+        return await createDocumentTextFile(localResult);
+      }
+
       throw new Error(
         `Unable to extract text from "${file.originalname}". The document may be image-based and requires an OCR service to process.`,
       );
     }
 
+    if (shouldUseConfiguredOCR) {
+      const ocrResult = await resolveConfiguredOCR();
+      if (ocrResult?.text?.trim()) {
+        return await createDocumentTextFile(ocrResult);
+      }
+      throw new Error(
+        `Unable to extract text from "${file.originalname}" with the configured OCR service.`,
+      );
+    }
+
+    if (isKnownDocumentType && !shouldUseConfiguredText) {
+      throw new Error(`File type ${effectiveMimeType} is not enabled for document parsing.`);
+    }
+
     const shouldUseSTT = fileConfig.checkType(
-      file.mimetype,
+      effectiveMimeType,
       fileConfig.stt?.supportedMimeTypes || [],
     );
 
@@ -873,12 +972,12 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
     }
 
     const shouldUseText = fileConfig.checkType(
-      file.mimetype,
+      effectiveMimeType,
       fileConfig.text?.supportedMimeTypes || [],
     );
 
     if (!shouldUseText) {
-      throw new Error(`File type ${file.mimetype} is not supported for text parsing.`);
+      throw new Error(`File type ${effectiveMimeType} is not supported for text parsing.`);
     }
 
     /**
@@ -903,8 +1002,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
             `Unable to extract text from "${file.originalname}". RAG text extraction was unavailable and the built-in parser produced no result.`,
           );
         }
-        const { text, bytes, filepath: docFileURL } = documentText;
-        return await createTextFile({ text, bytes, filepath: docFileURL });
+        return await createDocumentTextFile(documentText);
       }
       return await createTextFile({
         text: configuredText.text,

@@ -236,14 +236,65 @@ export const defaultOCRMimeTypes = [
   /^application\/vnd\.oasis\.opendocument\.(text|spreadsheet|presentation|graphics)$/,
 ];
 
-/** MIME types handled by the built-in document parser (pdf, docx, excel variants, ods/odt) */
-export const documentParserMimeTypes = [
+/** MIME types routed to the local AnyDoc engine. */
+export const anydocDocumentMimeTypes = [
   excelMimeTypes,
-  /^application\/pdf$/,
-  /^application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document$/,
-  /^application\/vnd\.oasis\.opendocument\.spreadsheet$/,
-  /^application\/vnd\.oasis\.opendocument\.text$/,
+  /^application\/msword$/i,
+  /^application\/vnd\.ms-word\.document\.macroenabled\.12$/i,
+  /^application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document$/i,
+  /^application\/(?:rtf|epub\+zip|csv)$/i,
+  /^text\/(?:rtf|csv)$/i,
+  /^application\/vnd\.ms-powerpoint$/i,
+  /^application\/vnd\.ms-powerpoint\.presentation\.macroenabled\.12$/i,
+  /^application\/vnd\.ms-powerpoint\.slideshow\.macroenabled\.12$/i,
+  /^application\/vnd\.openxmlformats-officedocument\.presentationml\.(?:presentation|slideshow)$/i,
+  /^application\/vnd\.ms-excel\.sheet\.(?:macroenabled|binary\.macroenabled)\.12$/i,
+  /^application\/vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)$/i,
 ];
+
+/** MIME types handled by local document extraction. PDFs use pdf-inspector; the rest use AnyDoc. */
+export const documentParserMimeTypes = [/^application\/pdf$/i, ...anydocDocumentMimeTypes];
+
+/** Extension fallback for uploads whose MIME type arrives generic or missing. */
+const parsedDocumentExtensions = new Set([
+  'pdf',
+  'doc',
+  'docx',
+  'docm',
+  'odt',
+  'rtf',
+  'epub',
+  'ppt',
+  'pps',
+  'pot',
+  'pptx',
+  'pptm',
+  'ppsx',
+  'ppsm',
+  'odp',
+  'xls',
+  'xlsx',
+  'xlsm',
+  'xlsb',
+  'ods',
+  'csv',
+]);
+
+/**
+ * Whether the document parser extracts text for this file, resolved the way the
+ * parser itself routes: MIME type first, filename extension as fallback.
+ * Single source of truth for every UI affordance that offers extracted text.
+ */
+export function isParsedDocument(type?: string | null, filename?: string | null): boolean {
+  if (type && documentParserMimeTypes.some((regex) => regex.test(type))) {
+    return true;
+  }
+  const dot = filename?.lastIndexOf('.') ?? -1;
+  if (filename == null || dot <= 0) {
+    return false;
+  }
+  return parsedDocumentExtensions.has(filename.slice(dot + 1).toLowerCase());
+}
 
 export const defaultTextMimeTypes = [/^[\w.-]+\/[\w.-]+$/];
 
@@ -253,6 +304,7 @@ export const supportedMimeTypes = [
   textMimeTypes,
   excelMimeTypes,
   applicationMimeTypes,
+  ...documentParserMimeTypes,
   imageMimeTypes,
   videoMimeTypes,
   audioMimeTypes,
@@ -484,6 +536,9 @@ export const fileConfig = {
   ocr: {
     supportedMimeTypes: defaultOCRMimeTypes,
   },
+  documentParser: {
+    supportedMimeTypes: documentParserMimeTypes,
+  },
   text: {
     supportedMimeTypes: defaultTextMimeTypes,
   },
@@ -534,7 +589,17 @@ export const fileConfigSchema = z.object({
       supportedMimeTypes: supportedMimeTypesSchema.optional(),
     })
     .optional(),
+  documentParser: z
+    .object({
+      supportedMimeTypes: supportedMimeTypesSchema.optional(),
+    })
+    .optional(),
   text: z
+    .object({
+      supportedMimeTypes: supportedMimeTypesSchema.optional(),
+    })
+    .optional(),
+  stt: z
     .object({
       supportedMimeTypes: supportedMimeTypesSchema.optional(),
     })
@@ -978,6 +1043,10 @@ export function mergeFileConfig(dynamic: z.infer<typeof fileConfigSchema> | unde
       ...fileConfig.ocr,
       supportedMimeTypes: fileConfig.ocr?.supportedMimeTypes || [],
     },
+    documentParser: {
+      ...fileConfig.documentParser,
+      supportedMimeTypes: fileConfig.documentParser?.supportedMimeTypes || [],
+    },
     text: {
       ...fileConfig.text,
       supportedMimeTypes: fileConfig.text?.supportedMimeTypes || [],
@@ -1029,6 +1098,18 @@ export function mergeFileConfig(dynamic: z.infer<typeof fileConfigSchema> | unde
     }
   }
 
+  if (dynamic.documentParser !== undefined) {
+    const { supportedMimeTypes: documentParserTypes, ...documentParserRest } =
+      dynamic.documentParser;
+    mergedConfig.documentParser = {
+      ...mergedConfig.documentParser,
+      ...documentParserRest,
+    };
+    if (documentParserTypes) {
+      mergedConfig.documentParser.supportedMimeTypes = convertStringsToRegex(documentParserTypes);
+    }
+  }
+
   if (dynamic.text !== undefined) {
     const { supportedMimeTypes: textMimeTypes, ...textRest } = dynamic.text;
     mergedConfig.text = {
@@ -1037,6 +1118,17 @@ export function mergeFileConfig(dynamic: z.infer<typeof fileConfigSchema> | unde
     };
     if (textMimeTypes) {
       mergedConfig.text.supportedMimeTypes = convertStringsToRegex(textMimeTypes);
+    }
+  }
+
+  if (dynamic.stt !== undefined) {
+    const { supportedMimeTypes: sttMimeTypes, ...sttRest } = dynamic.stt;
+    mergedConfig.stt = {
+      ...mergedConfig.stt,
+      ...sttRest,
+    };
+    if (sttMimeTypes) {
+      mergedConfig.stt.supportedMimeTypes = convertStringsToRegex(sttMimeTypes);
     }
   }
 

@@ -1,5 +1,5 @@
+import type { FileConfig, RegexLike } from './types/files';
 import type { MimeUploadCapability } from './file-config';
-import type { FileConfig } from './types/files';
 import {
   fileConfig as baseFileConfig,
   isAnthropicTextDocumentType,
@@ -11,9 +11,12 @@ import {
   setFileConfigRegexCompiler,
   documentParserMimeTypes,
   getEndpointFileConfig,
+  isParsedDocument,
   applicationMimeTypes,
+  defaultSTTMimeTypes,
   defaultOCRMimeTypes,
   supportedMimeTypes,
+  fileConfigSchema,
   mergeFileConfig,
   inferMimeType,
   textMimeTypes,
@@ -199,25 +202,160 @@ describe('documentParserMimeTypes', () => {
 
   it.each([
     'application/pdf',
+    'application/msword',
+    'application/vnd.ms-word.document.macroenabled.12',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/rtf',
+    'text/rtf',
+    'application/epub+zip',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.ms-powerpoint.presentation.macroenabled.12',
+    'application/vnd.ms-powerpoint.slideshow.macroenabled.12',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.ms-excel',
+    'application/vnd.ms-excel.sheet.macroenabled.12',
+    'application/vnd.ms-excel.sheet.binary.macroenabled.12',
     'application/msexcel',
     'application/x-msexcel',
     'application/x-ms-excel',
     'application/vnd.oasis.opendocument.spreadsheet',
     'application/vnd.oasis.opendocument.text',
+    'application/vnd.oasis.opendocument.presentation',
+    'text/csv',
+    'application/csv',
   ])('matches natively parseable type: %s', (mimeType) => {
     expect(check(mimeType)).toBe(true);
   });
 
-  it.each([
-    'application/vnd.oasis.opendocument.presentation',
-    'application/vnd.oasis.opendocument.graphics',
-    'text/plain',
-    'image/png',
-  ])('does not match OCR-only or unsupported type: %s', (mimeType) => {
-    expect(check(mimeType)).toBe(false);
+  it.each(['application/vnd.oasis.opendocument.graphics', 'text/plain', 'image/png'])(
+    'does not match OCR-only or unsupported type: %s',
+    (mimeType) => {
+      expect(check(mimeType)).toBe(false);
+    },
+  );
+
+  it('allows every local parser type through the general upload defaults', () => {
+    const locallyParsedTypes = [
+      'application/pdf',
+      'application/msword',
+      'application/vnd.ms-word.document.macroenabled.12',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/rtf',
+      'text/rtf',
+      'application/epub+zip',
+      'application/vnd.ms-powerpoint',
+      'application/vnd.ms-powerpoint.presentation.macroenabled.12',
+      'application/vnd.ms-powerpoint.slideshow.macroenabled.12',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      'application/vnd.openxmlformats-officedocument.presentationml.slideshow',
+      'application/vnd.ms-excel',
+      'application/vnd.ms-excel.sheet.macroenabled.12',
+      'application/vnd.ms-excel.sheet.binary.macroenabled.12',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.oasis.opendocument.text',
+      'application/vnd.oasis.opendocument.spreadsheet',
+      'application/vnd.oasis.opendocument.presentation',
+      'text/csv',
+      'application/csv',
+    ];
+
+    for (const mimeType of locallyParsedTypes) {
+      expect(supportedMimeTypes.some((regex) => regex.test(mimeType))).toBe(true);
+    }
+  });
+});
+
+describe('documentParser file config', () => {
+  const docx = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const matches = (types: RegexLike[] | undefined, mimeType: string): boolean =>
+    (types ?? []).some((regex) => regex.test(mimeType));
+
+  it('defaults to the built-in parser MIME types when unconfigured', () => {
+    const merged = mergeFileConfig(undefined);
+
+    expect(merged.documentParser?.supportedMimeTypes).toEqual(documentParserMimeTypes);
+  });
+
+  it('keeps the default when other sub-configs are set', () => {
+    const merged = mergeFileConfig({ ocr: { supportedMimeTypes: ['^image\\/png$'] } });
+
+    expect(merged.documentParser?.supportedMimeTypes).toEqual(documentParserMimeTypes);
+  });
+
+  it('lets an admin allowlist take precedence over the provider default', () => {
+    const merged = mergeFileConfig({
+      documentParser: { supportedMimeTypes: ['^application\\/pdf$'] },
+    });
+
+    expect(matches(merged.documentParser?.supportedMimeTypes, 'application/pdf')).toBe(true);
+    expect(matches(merged.documentParser?.supportedMimeTypes, docx)).toBe(false);
+    /** The default still matches docx, so the override is what changed the answer */
+    expect(matches(documentParserMimeTypes, docx)).toBe(true);
+  });
+
+  it('survives schema parsing, so a configured value reaches mergeFileConfig', () => {
+    const parsed = fileConfigSchema.parse({
+      documentParser: { supportedMimeTypes: ['^application\\/pdf$'] },
+    });
+
+    expect(parsed.documentParser?.supportedMimeTypes).toEqual(['^application\\/pdf$']);
+    expect(matches(mergeFileConfig(parsed).documentParser?.supportedMimeTypes, docx)).toBe(false);
+  });
+
+  it('skips invalid patterns instead of throwing', () => {
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const merged = mergeFileConfig({
+      documentParser: { supportedMimeTypes: ['^application\\/pdf$', '([unclosed'] },
+    });
+
+    expect(merged.documentParser?.supportedMimeTypes).toHaveLength(1);
+    expect(logged).toHaveBeenCalledTimes(1);
+    logged.mockRestore();
+  });
+});
+
+describe('stt file config', () => {
+  it('defaults to the built-in STT MIME types when unconfigured', () => {
+    const merged = mergeFileConfig(undefined);
+
+    expect(merged.stt?.supportedMimeTypes).toEqual(defaultSTTMimeTypes);
+  });
+
+  it('lets an admin allowlist take precedence over the default', () => {
+    const parsed = fileConfigSchema.parse({ stt: { supportedMimeTypes: ['^audio\\/wav$'] } });
+    const merged = mergeFileConfig(parsed);
+    const matches = (mimeType: string): boolean =>
+      (merged.stt?.supportedMimeTypes ?? []).some((regex) => regex.test(mimeType));
+
+    expect(matches('audio/wav')).toBe(true);
+    expect(matches('audio/mp3')).toBe(false);
+  });
+});
+
+describe('isParsedDocument', () => {
+  it('resolves by MIME type first', () => {
+    expect(isParsedDocument('application/pdf', 'renamed.bin')).toBe(true);
+    expect(
+      isParsedDocument('application/vnd.openxmlformats-officedocument.presentationml.presentation'),
+    ).toBe(true);
+  });
+
+  it('falls back to the filename when the MIME type is generic or wrong', () => {
+    /* Parsed records were historically stored as text/plain, and browsers can
+     * report application/octet-stream; the extension keeps both working. */
+    expect(isParsedDocument('text/plain', 'deck.pptx')).toBe(true);
+    expect(isParsedDocument('application/octet-stream', 'report.docx')).toBe(true);
+    expect(isParsedDocument(undefined, 'paper.pdf')).toBe(true);
+  });
+
+  it('rejects files the parser does not handle', () => {
+    expect(isParsedDocument('application/zip', 'archive.zip')).toBe(false);
+    expect(isParsedDocument('text/plain', 'notes.txt')).toBe(false);
+    expect(isParsedDocument(undefined, undefined)).toBe(false);
+    expect(isParsedDocument('', '.pptx')).toBe(false);
   });
 });
 
