@@ -1,12 +1,26 @@
 const { createMCPToolCacheService, MCPServersRegistry } = require('@librechat/api');
-const { getCachedTools, setCachedTools } = require('./getCachedTools');
+const {
+  getCachedTools,
+  setCachedToolsWithinGlobalLock,
+  getCachedAppServerTools,
+  setCachedAppServerTools,
+  setCachedToolsIfCurrent,
+  getMCPToolsCacheGeneration,
+  renewMCPToolsCacheGeneration,
+} = require('./getCachedTools');
 
 const { mergeAppTools, cacheMCPServerTools, updateMCPServerTools, getMCPServerTools } =
   createMCPToolCacheService({
     getCachedTools,
-    setCachedTools,
+    setCachedTools: setCachedToolsWithinGlobalLock,
+    setCachedToolsIfCurrent,
+    getCachedAppServerTools,
+    setCachedAppServerTools,
     getServerConfig: (serverName, userId) =>
       MCPServersRegistry.getInstance().getServerConfig(serverName, userId),
+    getAllServerConfigs: () => MCPServersRegistry.getInstance().getAllServerConfigs(),
+    isAppServerConfig: (serverName, effectiveConfig) =>
+      MCPServersRegistry.getInstance().isAppServerConfig(serverName, effectiveConfig),
   });
 
 module.exports = {
@@ -14,4 +28,6 @@ module.exports = {
   getMCPServerTools,
   cacheMCPServerTools,
   updateMCPServerTools,
+  getMCPToolsCacheGeneration,
+  renewMCPToolsCacheGeneration,
 };

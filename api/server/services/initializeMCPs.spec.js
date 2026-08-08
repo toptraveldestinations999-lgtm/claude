@@ -42,6 +42,8 @@ jest.mock('./Config', () => ({
 const mockCreateMCPServersRegistry = jest.fn();
 const mockCreateMCPManager = jest.fn();
 const mockMCPManagerInstance = {
+  connectAppServers: jest.fn(),
+  disconnectAppServers: jest.fn(),
   getAppToolFunctions: jest.fn(),
 };
 
@@ -51,6 +53,41 @@ jest.mock('~/config', () => ({
   },
   get createMCPManager() {
     return mockCreateMCPManager;
+  },
+}));
+
+const mockSetMCPToolsChangedHandler = jest.fn();
+const mockSetMCPToolsChangedGenerationHandler = jest.fn();
+const mockSetMCPToolsChangedGenerationRenewalHandler = jest.fn();
+const mockRegisterShutdownTask = jest.fn();
+const mockUpdateMCPServerTools = jest.fn();
+const mockGetMCPToolsCacheGeneration = jest.fn();
+const mockRenewMCPToolsCacheGeneration = jest.fn();
+
+jest.mock('@librechat/api', () => ({
+  get registerShutdownTask() {
+    return mockRegisterShutdownTask;
+  },
+  get setMCPToolsChangedHandler() {
+    return mockSetMCPToolsChangedHandler;
+  },
+  get setMCPToolsChangedGenerationHandler() {
+    return mockSetMCPToolsChangedGenerationHandler;
+  },
+  get setMCPToolsChangedGenerationRenewalHandler() {
+    return mockSetMCPToolsChangedGenerationRenewalHandler;
+  },
+}));
+
+jest.mock('./Config/mcp', () => ({
+  get updateMCPServerTools() {
+    return mockUpdateMCPServerTools;
+  },
+  get getMCPToolsCacheGeneration() {
+    return mockGetMCPToolsCacheGeneration;
+  },
+  get renewMCPToolsCacheGeneration() {
+    return mockRenewMCPToolsCacheGeneration;
   },
 }));
 
@@ -65,6 +102,8 @@ describe('initializeMCPs', () => {
     mockCreateMCPServersRegistry.mockReturnValue(undefined);
     mockCreateMCPManager.mockResolvedValue(mockMCPManagerInstance);
     mockMCPManagerInstance.getAppToolFunctions.mockResolvedValue({});
+    mockMCPManagerInstance.connectAppServers.mockResolvedValue(undefined);
+    mockMCPManagerInstance.disconnectAppServers.mockResolvedValue(undefined);
     mockMergeAppTools.mockResolvedValue(undefined);
   });
 
@@ -183,6 +222,20 @@ describe('initializeMCPs', () => {
       expect(mockCreateMCPManager).toHaveBeenCalledWith(mcpServers);
     });
 
+    it('should register app connections for graceful shutdown', async () => {
+      mockGetAppConfig.mockResolvedValue({ mcpConfig: null });
+
+      await initializeMCPs();
+
+      expect(mockRegisterShutdownTask).toHaveBeenCalledWith(
+        'MCP app connections',
+        expect.any(Function),
+      );
+      const shutdown = mockRegisterShutdownTask.mock.calls[0][1];
+      await shutdown();
+      expect(mockMCPManagerInstance.disconnectAppServers).toHaveBeenCalledTimes(1);
+    });
+
     it('should throw and log error if MCPManager initialization fails', async () => {
       const managerError = new Error('Manager initialization failed');
       mockCreateMCPManager.mockRejectedValue(managerError);
@@ -197,29 +250,31 @@ describe('initializeMCPs', () => {
   });
 
   describe('Tool merging behavior', () => {
-    it('should NOT merge tools when no configured servers exist', async () => {
+    it('should clear stale app tool metadata when no configured servers exist', async () => {
       mockGetAppConfig.mockResolvedValue({
         mcpConfig: null, // No configured servers
       });
 
       await initializeMCPs();
 
-      expect(mockMCPManagerInstance.getAppToolFunctions).not.toHaveBeenCalled();
-      expect(mockMergeAppTools).not.toHaveBeenCalled();
+      expect(mockMCPManagerInstance.getAppToolFunctions).toHaveBeenCalledTimes(1);
+      expect(mockMergeAppTools).toHaveBeenCalledWith({});
+      expect(mockMCPManagerInstance.connectAppServers).not.toHaveBeenCalled();
       expect(logger.debug).toHaveBeenCalledWith(
         '[MCP] No servers configured. MCPManager ready for UI-based servers.',
       );
     });
 
-    it('should NOT merge tools when mcpConfig is empty object', async () => {
+    it('should clear stale app tool metadata when mcpConfig is empty', async () => {
       mockGetAppConfig.mockResolvedValue({
         mcpConfig: {}, // Empty object
       });
 
       await initializeMCPs();
 
-      expect(mockMCPManagerInstance.getAppToolFunctions).not.toHaveBeenCalled();
-      expect(mockMergeAppTools).not.toHaveBeenCalled();
+      expect(mockMCPManagerInstance.getAppToolFunctions).toHaveBeenCalledTimes(1);
+      expect(mockMergeAppTools).toHaveBeenCalledWith({});
+      expect(mockMCPManagerInstance.connectAppServers).not.toHaveBeenCalled();
       expect(logger.debug).toHaveBeenCalledWith(
         '[MCP] No servers configured. MCPManager ready for UI-based servers.',
       );
@@ -240,6 +295,10 @@ describe('initializeMCPs', () => {
 
       expect(mockMCPManagerInstance.getAppToolFunctions).toHaveBeenCalledTimes(1);
       expect(mockMergeAppTools).toHaveBeenCalledWith(mcpTools);
+      expect(mockMCPManagerInstance.connectAppServers).toHaveBeenCalledTimes(1);
+      expect(mockMergeAppTools.mock.invocationCallOrder[0]).toBeLessThan(
+        mockMCPManagerInstance.connectAppServers.mock.invocationCallOrder[0],
+      );
       expect(logger.info).toHaveBeenCalledWith(
         '[MCP] Initialized with 1 configured server and 2 tools.',
       );
@@ -257,6 +316,16 @@ describe('initializeMCPs', () => {
       expect(logger.info).toHaveBeenCalledWith(
         '[MCP] Initialized with 1 configured server and 0 tools.',
       );
+    });
+
+    it('should connect app servers when startup cache synchronization fails', async () => {
+      const mcpServers = { 'test-server': { type: 'sse', url: 'http://localhost:3001' } };
+      mockGetAppConfig.mockResolvedValue({ mcpConfig: mcpServers });
+      mockMergeAppTools.mockRejectedValueOnce(new Error('cache lock timed out'));
+
+      await expect(initializeMCPs()).rejects.toThrow('cache lock timed out');
+
+      expect(mockMCPManagerInstance.connectAppServers).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -313,5 +382,47 @@ describe('initializeMCPs', () => {
       // Verify manager was created with empty config (not null/undefined)
       expect(mockCreateMCPManager).toHaveBeenCalledWith({});
     });
+  });
+});
+
+describe('refreshChangedServerTools', () => {
+  const { refreshChangedServerTools } = require('./initializeMCPs');
+  const event = {
+    serverName: 'dynamic',
+    serverConfig: { type: 'streamable-http', url: 'https://mcp.example.com' },
+    tools: [{ name: 'tool', inputSchema: { type: 'object' } }],
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('publishes the complete refreshed snapshot in its original cache scope', async () => {
+    await refreshChangedServerTools({ ...event, userId: 'user-1' });
+
+    expect(mockUpdateMCPServerTools).toHaveBeenCalledWith({ ...event, userId: 'user-1' });
+    expect(logger.info).toHaveBeenCalledWith(
+      '[MCP][dynamic] Tool list changed; refreshed 1 tool for user user-1',
+    );
+  });
+
+  it('publishes an empty app-level snapshot so removals take effect', async () => {
+    await refreshChangedServerTools({ ...event, tools: [] });
+
+    expect(mockUpdateMCPServerTools).toHaveBeenCalledWith({ ...event, tools: [] });
+  });
+
+  it('is registered as the tools-changed handler during initialization', async () => {
+    mockGetAppConfig.mockResolvedValue({ mcpConfig: null, mcpSettings: {} });
+
+    await initializeMCPs();
+
+    expect(mockSetMCPToolsChangedHandler).toHaveBeenCalledWith(refreshChangedServerTools);
+    expect(mockSetMCPToolsChangedGenerationHandler).toHaveBeenCalledWith(
+      mockGetMCPToolsCacheGeneration,
+    );
+    expect(mockSetMCPToolsChangedGenerationRenewalHandler).toHaveBeenCalledWith(
+      mockRenewMCPToolsCacheGeneration,
+    );
   });
 });

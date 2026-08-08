@@ -1,6 +1,17 @@
 const mongoose = require('mongoose');
 const { logger } = require('@librechat/data-schemas');
+const {
+  registerShutdownTask,
+  setMCPToolsChangedHandler,
+  setMCPToolsChangedGenerationHandler,
+  setMCPToolsChangedGenerationRenewalHandler,
+} = require('@librechat/api');
 const { mergeAppTools, getAppConfig } = require('./Config');
+const {
+  getMCPToolsCacheGeneration,
+  renewMCPToolsCacheGeneration,
+  updateMCPServerTools,
+} = require('./Config/mcp');
 const { createMCPServersRegistry, createMCPManager } = require('~/config');
 
 /**
@@ -16,6 +27,34 @@ async function resolveMCPAllowlists(ctx) {
     allowedDomains: appConfig?.mcpSettings?.allowedDomains,
     allowedAddresses: appConfig?.mcpSettings?.allowedAddresses,
   };
+}
+
+/**
+ * Refreshes one server's tools after it reported `notifications/tools/list_changed`.
+ *
+ * A server that builds tools at runtime is the case this exists for: without it the tool list
+ * stayed frozen at connection time and only a restart picked up the change (#7117). The list is
+ * re-fetched from the live connection and written over that server's cache entry, so tools that
+ * disappeared stop being advertised too.
+ */
+async function refreshChangedServerTools({
+  serverName,
+  userId,
+  tools,
+  serverConfig,
+  publicationGeneration,
+}) {
+  await updateMCPServerTools({
+    userId,
+    serverName,
+    tools,
+    serverConfig,
+    ...(publicationGeneration && { publicationGeneration }),
+  });
+  const toolCount = tools.length;
+  logger.info(
+    `[MCP][${serverName}] Tool list changed; refreshed ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}${userId ? ` for user ${userId}` : ''}`,
+  );
 }
 
 /**
@@ -39,16 +78,25 @@ async function initializeMCPs() {
 
   try {
     const mcpManager = await createMCPManager(mcpServers || {});
+    setMCPToolsChangedHandler(refreshChangedServerTools);
+    setMCPToolsChangedGenerationHandler(getMCPToolsCacheGeneration);
+    setMCPToolsChangedGenerationRenewalHandler(renewMCPToolsCacheGeneration);
+    registerShutdownTask('MCP app connections', () => mcpManager.disconnectAppServers());
 
+    const mcpTools = (await mcpManager.getAppToolFunctions()) || {};
     if (mcpServers && Object.keys(mcpServers).length > 0) {
-      const mcpTools = (await mcpManager.getAppToolFunctions()) || {};
-      await mergeAppTools(mcpTools);
+      try {
+        await mergeAppTools(mcpTools);
+      } finally {
+        await mcpManager.connectAppServers();
+      }
       const serverCount = Object.keys(mcpServers).length;
       const toolCount = Object.keys(mcpTools).length;
       logger.info(
         `[MCP] Initialized with ${serverCount} configured ${serverCount === 1 ? 'server' : 'servers'} and ${toolCount} ${toolCount === 1 ? 'tool' : 'tools'}.`,
       );
     } else {
+      await mergeAppTools(mcpTools);
       logger.debug('[MCP] No servers configured. MCPManager ready for UI-based servers.');
     }
   } catch (error) {
@@ -58,3 +106,4 @@ async function initializeMCPs() {
 }
 
 module.exports = initializeMCPs;
+module.exports.refreshChangedServerTools = refreshChangedServerTools;
