@@ -299,6 +299,11 @@ export const EDITING_ALLOWED_SHORTCUTS: ReadonlySet<ShortcutActionId> = new Set(
   'showShortcuts',
   'submitMessage',
   'escalateSteer',
+  /* The composer keeps focus across a send, so this is where a user reads the
+     hint naming it and where they press it. Filtering it out as an editing
+     chord made the one shortcut the composer advertises the one that did
+     nothing; it is a no-op whenever no reply is running. */
+  'stopGenerating',
 ]);
 
 export type ShortcutAction = ShortcutDefinition & {
@@ -504,6 +509,7 @@ export function useShortcutActions(): ShortcutAction[] {
   const isSubmitting = useRecoilValue(store.isSubmittingFamily(0));
   const [sidebarExpanded, setSidebarExpanded] = useRecoilState(store.sidebarExpanded);
   const setShowShortcutsDialog = useSetRecoilState(store.showShortcutsDialog);
+  const setShowFilesDialog = useSetRecoilState(store.showFilesDialog);
   const setIsTemporary = useSetRecoilState(store.isTemporary);
   const setDeleteTarget = useSetRecoilState(store.keyboardDeleteTarget);
   const hasAccessToTemporaryChat = useHasAccess({
@@ -598,10 +604,22 @@ export function useShortcutActions(): ShortcutAction[] {
     return copy(text.trim(), { format: 'text/plain' });
   }, []);
 
-  const handleStopGenerating = useCallback(
-    () => clickElement('[data-testid="stop-generation-button"]'),
-    [],
-  );
+  const handleStopGenerating = useCallback(() => {
+    /* Both split panes can be generating at once, each advertising this
+       shortcut under its own composer; stop the run the user is focused in
+       rather than always the first pane's. The composer keeps its stop control
+       mounted (hidden) whenever the during-run send button takes the visible
+       slot, so typing a steer never costs the focused form its match. The
+       document-wide fallback is for focus that sits outside any composer. */
+    const focusedPane = document.activeElement?.closest('form');
+    const scoped = focusedPane?.querySelector<HTMLElement>(
+      '[data-testid="stop-generation-button"]',
+    );
+    if (scoped != null) {
+      return clickTarget(scoped);
+    }
+    return clickElement('[data-testid="stop-generation-button"]');
+  }, []);
 
   const handleRegenerateResponse = useCallback(
     () => clickElement('[data-testid="regenerate-generation-button"]'),
@@ -705,8 +723,20 @@ export function useShortcutActions(): ShortcutAction[] {
   ]);
 
   const handleUploadFile = useCallback(() => {
+    /* Same resolution as the stop shortcut, and for the same reason: both
+       split panes mount a composer advertising this shortcut, so attach to the
+       one the user is focused in rather than always the first in the document.
+       The document-wide lookups behind it cover focus sitting outside any
+       composer, and `#attach-file` is the single-instance legacy control. */
+    const focusedPane = document.activeElement?.closest('form');
+    const scoped = focusedPane?.querySelector<HTMLElement>(
+      '[data-testid="composer-palette-button"]',
+    );
+    if (scoped != null) {
+      return clickTarget(scoped);
+    }
     const btn =
-      document.querySelector<HTMLButtonElement>('#attach-file-menu-button') ??
+      document.querySelector<HTMLElement>('[data-testid="composer-palette-button"]') ??
       document.querySelector<HTMLButtonElement>('#attach-file');
     return clickTarget(btn);
   }, []);
@@ -815,7 +845,12 @@ export function useShortcutActions(): ShortcutAction[] {
   const handleOpenPrompts = useCallback(() => handleOpenPanel('prompts'), [handleOpenPanel]);
   const handleOpenMemories = useCallback(() => handleOpenPanel('memories'), [handleOpenPanel]);
   const handleOpenParameters = useCallback(() => handleOpenPanel('parameters'), [handleOpenPanel]);
-  const handleOpenFiles = useCallback(() => handleOpenPanel('files'), [handleOpenPanel]);
+  /* The file manager moved out of the side panel and into a dialog, so there is
+     no `nav-panel-files` button left for `handleOpenPanel` to find. */
+  const handleOpenFiles = useCallback(() => {
+    setShowFilesDialog(true);
+    return true;
+  }, [setShowFilesDialog]);
   const handleOpenBookmarks = useCallback(() => handleOpenPanel('bookmarks'), [handleOpenPanel]);
   const handleOpenMCP = useCallback(() => handleOpenPanel('mcp-builder'), [handleOpenPanel]);
 
