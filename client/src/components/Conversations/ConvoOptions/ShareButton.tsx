@@ -1,8 +1,16 @@
 import React, { useState, useEffect } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Copy, CopyCheck } from 'lucide-react';
+import { Copy, CopyCheck } from 'lucide';
 import { useGetSharedLinkQuery } from 'librechat-data-provider/react-query';
-import { OGDialogTemplate, Button, Spinner, OGDialog, Checkbox, Label } from '@librechat/client';
+import {
+  Label,
+  Button,
+  Spinner,
+  OGDialog,
+  Checkbox,
+  MorphIcon,
+  OGDialogTemplate,
+} from '@librechat/client';
 import { useLatestMessageId } from '~/hooks/Messages/useLatestMessage';
 import { useLocalize, useCopyToClipboard } from '~/hooks';
 import { useGetStartupConfig } from '~/data-provider';
@@ -154,11 +162,7 @@ export default function ShareButton({
                     }}
                     className={cn('shrink-0', isCopying ? 'cursor-default' : '')}
                   >
-                    {isCopying ? (
-                      <CopyCheck className="size-4" aria-hidden="true" />
-                    ) : (
-                      <Copy className="size-4" aria-hidden="true" />
-                    )}
+                    <MorphIcon icon={isCopying ? CopyCheck : Copy} className="size-4" />
                   </Button>
                 </div>
               )}

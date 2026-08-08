@@ -1,7 +1,8 @@
 import React from 'react';
-import { Link, Pin, PinOff } from 'lucide-react';
+import { Link } from 'lucide-react';
+import { Pin, PinOff } from 'lucide';
 import { useQueryClient } from '@tanstack/react-query';
-import { OGDialogContent, Button, useToastContext } from '@librechat/client';
+import { OGDialogContent, Button, MorphIcon, useToastContext } from '@librechat/client';
 import {
   QueryKeys,
   Constants,
@@ -126,7 +127,7 @@ const AgentDetailContent: React.FC<AgentDetailContentProps> = ({ agent }) => {
           title={isFavorite ? localize('com_ui_unpin') : localize('com_ui_pin')}
           aria-label={isFavorite ? localize('com_ui_unpin') : localize('com_ui_pin')}
         >
-          {isFavorite ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+          <MorphIcon icon={isFavorite ? PinOff : Pin} className="h-4 w-4" />
         </Button>
         <Button
           variant="outline"

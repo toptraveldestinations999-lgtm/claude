@@ -1,6 +1,7 @@
 import React, { useState, useMemo, memo } from 'react';
+import { Copy, Check } from 'lucide';
 import { useRecoilState } from 'recoil';
-import { EditIcon, Clipboard, CheckMark, ContinueIcon, RegenerateIcon } from '@librechat/client';
+import { EditIcon, MorphIcon, ContinueIcon, RegenerateIcon } from '@librechat/client';
 import type { TConversation, TMessage, TFeedback } from 'librechat-data-provider';
 import { useGenerationsByLatest, useLocalize } from '~/hooks';
 import { Fork } from '~/components/Conversations';
@@ -217,7 +218,7 @@ const HoverButtons = ({
         title={
           isCopied ? localize('com_ui_copied_to_clipboard') : localize('com_ui_copy_to_clipboard')
         }
-        icon={isCopied ? <CheckMark className="h-[18px] w-[18px]" /> : <Clipboard size="19" />}
+        icon={<MorphIcon icon={isCopied ? Check : Copy} size={19} />}
         isLast={isLast}
         className={cn(
           'ml-0 flex items-center gap-1.5 text-xs',

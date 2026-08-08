@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Clipboard, CheckMark } from '@librechat/client';
+import { Copy, Check } from 'lucide';
+import { MorphIcon } from '@librechat/client';
 import type { TMessage, SearchResultData } from 'librechat-data-provider';
 import { useLocalize, useCopyToClipboard } from '~/hooks';
 
@@ -27,11 +28,7 @@ export default function MinimalHoverButtons({ message, searchResults }: THoverBu
           isCopied ? localize('com_ui_copied_to_clipboard') : localize('com_ui_copy_to_clipboard')
         }
       >
-        {isCopied ? (
-          <CheckMark className="h-[19px] w-[19px]" />
-        ) : (
-          <Clipboard className="h-[19px] w-[19px]" />
-        )}
+        <MorphIcon icon={isCopied ? Check : Copy} size={19} />
       </button>
     </div>
   );
